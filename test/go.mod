@@ -20,7 +20,7 @@ require (
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6
 	github.com/sagernet/sing-sstp v0.0.0-20261222094048-e0309992b8c5
-	github.com/sagernet/sing-tailscale v0.0.0-20261223125541-8ef88e000d82
+	github.com/sagernet/sing-tailscale v0.0.0-20261224083223-aa4777dd2074
 	github.com/sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c
 	github.com/spyzhov/ajson v0.9.4
 	github.com/stretchr/testify v1.12.1
@@ -187,6 +187,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
 	gotest.tools/v3 v3.5.1 // indirect
 	lukechampine.com/blake3 v1.3.0 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
