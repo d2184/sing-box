@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -10,12 +11,21 @@ import (
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 )
 
-var _ adapter.LifecycleService = (*ReferenceManager)(nil)
+var (
+	_ adapter.LifecycleService               = (*ReferenceManager)(nil)
+	_ adapter.DomainResolverReferenceTracker = (*ReferenceManager)(nil)
+)
+
+type domainResolverKey struct {
+	tag      string
+	endpoint bool
+}
 
 type ReferenceManager struct {
 	ctx                    context.Context
@@ -24,7 +34,8 @@ type ReferenceManager struct {
 	dnsRules               []option.DNSRule
 	staticOutbounds        []string
 	staticTransports       []string
-	domainResolvers        map[string]string
+	domainResolversAccess  sync.RWMutex
+	domainResolvers        map[domainResolverKey][]string
 	subscriber             *observable.Subscriber[struct{}]
 	pauseManager           pause.Manager
 	devicePaused           atomic.Bool
@@ -41,17 +52,23 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		staticOutbounds = append(staticOutbounds, options.NTP.Detour)
 		staticTransports = append(staticTransports, domainResolverServer(options.NTP.DialerOptions))
 	}
-	domainResolvers := make(map[string]string)
-	for _, outboundOptions := range options.Outbounds {
-		dialerOptionsWrapper, isDialerOptionsWrapper := outboundOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[outboundOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+	domainResolvers := make(map[domainResolverKey][]string)
+	for i, outboundOptions := range options.Outbounds {
+		if resolvers := appendDomainResolver(nil, outboundOptions.Options); len(resolvers) > 0 {
+			tag := outboundOptions.Tag
+			if tag == "" {
+				tag = F.ToString(i)
+			}
+			domainResolvers[domainResolverKey{tag: tag}] = resolvers
 		}
 	}
-	for _, endpointOptions := range options.Endpoints {
-		dialerOptionsWrapper, isDialerOptionsWrapper := endpointOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[endpointOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+	for i, endpointOptions := range options.Endpoints {
+		if resolvers := appendDomainResolver(nil, endpointOptions.Options); len(resolvers) > 0 {
+			tag := endpointOptions.Tag
+			if tag == "" {
+				tag = F.ToString(i)
+			}
+			domainResolvers[domainResolverKey{tag: tag, endpoint: true}] = resolvers
 		}
 	}
 	for _, inboundOptions := range options.Inbounds {
@@ -89,23 +106,70 @@ func domainResolverServer(dialerOptions option.DialerOptions) string {
 	return dialerOptions.DomainResolver.Server
 }
 
+func appendDomainResolver(transports []string, rawOptions any) []string {
+	dialerOptionsWrapper, isDialerOptionsWrapper := rawOptions.(option.DialerOptionsWrapper)
+	if isDialerOptionsWrapper {
+		domainResolver := dialerOptionsWrapper.TakeDialerOptions().DomainResolver
+		if domainResolver != nil && domainResolver.Server != "" {
+			transports = append(transports, domainResolver.Server)
+		}
+	}
+	return transports
+}
+
 func (m *ReferenceManager) Name() string {
 	return "reference manager"
+}
+
+func (m *ReferenceManager) UpdateDomainResolvers(tag string, isEndpoint bool, rawOptions any) {
+	if tag == "" {
+		return
+	}
+	key := domainResolverKey{tag: tag, endpoint: isEndpoint}
+	resolvers := appendDomainResolver(nil, rawOptions)
+	m.domainResolversAccess.Lock()
+	if len(resolvers) > 0 {
+		m.domainResolvers[key] = resolvers
+	} else {
+		delete(m.domainResolvers, key)
+	}
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
+}
+
+func (m *ReferenceManager) RemoveDomainResolvers(tag string, isEndpoint bool) {
+	if tag == "" {
+		return
+	}
+	key := domainResolverKey{tag: tag, endpoint: isEndpoint}
+	m.domainResolversAccess.Lock()
+	delete(m.domainResolvers, key)
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
 }
 
 func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
 		return nil
 	}
-	m.subscriber = observable.NewSubscriber[struct{}](1)
-	scope.Add(m.subscriber.Close)
+	subscriber := observable.NewSubscriber[struct{}](1)
+	m.domainResolversAccess.Lock()
+	m.subscriber = subscriber
+	m.domainResolversAccess.Unlock()
+	scope.Add(subscriber.Close)
 	history := service.PtrFromContext[urltest.HistoryStorage](m.ctx)
 	if history != nil {
-		history.AddUpdateHook(m.subscriber)
+		history.AddUpdateHook(subscriber)
 	}
 	clashMode := service.PtrFromContext[clashmode.Manager](m.ctx)
 	if clashMode != nil {
-		clashMode.AddUpdateHook(m.subscriber)
+		clashMode.AddUpdateHook(subscriber)
 	}
 	if m.pauseManager != nil {
 		m.devicePaused.Store(m.pauseManager.IsDevicePaused())
@@ -122,7 +186,7 @@ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 			default:
 				return
 			}
-			m.subscriber.Emit(struct{}{})
+			subscriber.Emit(struct{}{})
 		})
 		scope.Add(func() error {
 			m.pauseManager.UnregisterCallback(pauseCallback)
@@ -235,7 +299,11 @@ func (m *ReferenceManager) update() {
 			continue
 		}
 		referencedOutbounds[tag] = true
-		transportQueue = append(transportQueue, m.domainResolvers[tag])
+		_, isEndpoint := outbound.(adapter.Endpoint)
+		m.domainResolversAccess.RLock()
+		domainResolvers := m.domainResolvers[domainResolverKey{tag: tag, endpoint: isEndpoint}]
+		m.domainResolversAccess.RUnlock()
+		transportQueue = append(transportQueue, domainResolvers...)
 		outboundReferrer, isOutboundReferrer := outbound.(adapter.Referrer)
 		if isOutboundReferrer {
 			outbounds, dnsServers := outboundReferrer.References()
