@@ -3,18 +3,23 @@ package route
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 )
 
-var _ adapter.LifecycleService = (*ReferenceManager)(nil)
+var (
+	_ adapter.LifecycleService               = (*ReferenceManager)(nil)
+	_ adapter.DomainResolverReferenceTracker = (*ReferenceManager)(nil)
+)
 
 type ReferenceManager struct {
 	ctx                    context.Context
@@ -23,6 +28,7 @@ type ReferenceManager struct {
 	dnsRules               []option.DNSRule
 	staticOutbounds        []string
 	staticTransports       []string
+	domainResolversAccess  sync.RWMutex
 	domainResolvers        map[string]string
 	subscriber             *observable.Subscriber[struct{}]
 	pauseManager           pause.Manager
@@ -40,16 +46,22 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		staticTransports = append(staticTransports, domainResolverServer(options.NTP.DialerOptions))
 	}
 	domainResolvers := make(map[string]string)
-	for _, outboundOptions := range options.Outbounds {
-		dialerOptionsWrapper, isDialerOptionsWrapper := outboundOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[outboundOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+	for i, outboundOptions := range options.Outbounds {
+		if server := rawDomainResolverServer(outboundOptions.Options); server != "" {
+			tag := outboundOptions.Tag
+			if tag == "" {
+				tag = F.ToString(i)
+			}
+			domainResolvers[tag] = server
 		}
 	}
-	for _, endpointOptions := range options.Endpoints {
-		dialerOptionsWrapper, isDialerOptionsWrapper := endpointOptions.Options.(option.DialerOptionsWrapper)
-		if isDialerOptionsWrapper {
-			domainResolvers[endpointOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+	for i, endpointOptions := range options.Endpoints {
+		if server := rawDomainResolverServer(endpointOptions.Options); server != "" {
+			tag := endpointOptions.Tag
+			if tag == "" {
+				tag = F.ToString(i)
+			}
+			domainResolvers[tag] = server
 		}
 	}
 	for _, inboundOptions := range options.Inbounds {
@@ -88,8 +100,47 @@ func domainResolverServer(dialerOptions option.DialerOptions) string {
 	return dialerOptions.DomainResolver.Server
 }
 
+func rawDomainResolverServer(rawOptions any) string {
+	dialerOptionsWrapper, isDialerOptionsWrapper := rawOptions.(option.DialerOptionsWrapper)
+	if !isDialerOptionsWrapper {
+		return ""
+	}
+	return domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
+}
+
 func (m *ReferenceManager) Name() string {
 	return "reference manager"
+}
+
+func (m *ReferenceManager) UpdateDomainResolvers(tag string, rawOptions any) {
+	if tag == "" {
+		return
+	}
+	server := rawDomainResolverServer(rawOptions)
+	m.domainResolversAccess.Lock()
+	if server != "" {
+		m.domainResolvers[tag] = server
+	} else {
+		delete(m.domainResolvers, tag)
+	}
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
+}
+
+func (m *ReferenceManager) RemoveDomainResolvers(tag string) {
+	if tag == "" {
+		return
+	}
+	m.domainResolversAccess.Lock()
+	delete(m.domainResolvers, tag)
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
 }
 
 func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -225,7 +276,12 @@ func (m *ReferenceManager) update() {
 			continue
 		}
 		referencedOutbounds[tag] = true
-		transportQueue = append(transportQueue, m.domainResolvers[tag])
+		m.domainResolversAccess.RLock()
+		domainResolver := m.domainResolvers[tag]
+		m.domainResolversAccess.RUnlock()
+		if domainResolver != "" {
+			transportQueue = append(transportQueue, domainResolver)
+		}
 		outboundReferrer, isOutboundReferrer := outbound.(adapter.Referrer)
 		if isOutboundReferrer {
 			outbounds, dnsServers := outboundReferrer.References()

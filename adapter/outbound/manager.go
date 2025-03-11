@@ -11,22 +11,33 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 )
 
-var _ adapter.OutboundManager = (*Manager)(nil)
+var (
+	_ adapter.OutboundManager        = (*Manager)(nil)
+	_ adapter.DynamicOutboundManager = (*Manager)(nil)
+)
 
 type Manager struct {
-	registry         adapter.OutboundRegistry
-	endpointRegistry adapter.EndpointRegistry
-	defaultReference option.OutboundReference
-	references       map[referenceKey]*referenceBinding
-	pending          []*referenceBinding
-	access           sync.RWMutex
-	outbounds        []adapter.Outbound
-	outboundByTag    map[string]adapter.Outbound
-	firstOutbound    adapter.Outbound
-	defaultOutbound  adapter.Outbound
-	sortedOutbounds  []adapter.Outbound
+	mutation         sync.Mutex
+	lifecycle        *adapter.LifecycleGroup
+	stage            adapter.StartStage
+	referenceTracker adapter.DomainResolverReferenceTracker
+
+	registry           adapter.OutboundRegistry
+	endpointRegistry   adapter.EndpointRegistry
+	defaultReference   option.OutboundReference
+	references         map[referenceKey]*referenceBinding
+	pending            []*referenceBinding
+	referencesResolved bool
+	derivedTags        map[string]bool
+	access             sync.RWMutex
+	outbounds          []adapter.Outbound
+	outboundByTag      map[string]adapter.Outbound
+	firstOutbound      adapter.Outbound
+	defaultOutbound    adapter.Outbound
+	compatibleOutbound adapter.Outbound
 }
 
 func NewManager(registry adapter.OutboundRegistry, endpointRegistry adapter.EndpointRegistry, defaultReference option.OutboundReference) *Manager {
@@ -35,8 +46,15 @@ func NewManager(registry adapter.OutboundRegistry, endpointRegistry adapter.Endp
 		endpointRegistry: endpointRegistry,
 		defaultReference: defaultReference,
 		references:       make(map[referenceKey]*referenceBinding),
+		derivedTags:      make(map[string]bool),
 		outboundByTag:    make(map[string]adapter.Outbound),
 	}
+}
+
+func (m *Manager) RegisterCompatible(outbound adapter.Outbound) {
+	m.access.Lock()
+	m.compatibleOutbound = outbound
+	m.access.Unlock()
 }
 
 func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
@@ -68,25 +86,46 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
 			return err
 		}
 	}
+	m.referencesResolved = true
 	if defaultTag != "" {
-		defaultOutbound, loaded := m.outboundByTag[defaultTag]
+		defaultOutbound, loaded := m.lookup(defaultTag)
 		if !loaded {
 			return E.New("default outbound not found: ", defaultTag)
 		}
 		m.defaultOutbound = defaultOutbound
 	}
-	sortedOutbounds, err := sortOutbounds(m.outbounds)
-	if err != nil {
-		return err
+	_, err := sortOutbounds(m.collectOutboundsForSortLocked())
+	return err
+}
+
+func (m *Manager) collectOutboundsForSort() []adapter.Outbound {
+	m.access.RLock()
+	defer m.access.RUnlock()
+	return m.collectOutboundsForSortLocked()
+}
+
+func (m *Manager) collectOutboundsForSortLocked() []adapter.Outbound {
+	outbounds := append([]adapter.Outbound(nil), m.outbounds...)
+	if m.compatibleOutbound != nil {
+		if _, hasCompatible := m.outboundByTag["Compatible"]; !hasCompatible {
+			outbounds = append(outbounds, m.compatibleOutbound)
+		}
 	}
-	m.sortedOutbounds = sortedOutbounds
-	return nil
+	return outbounds
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	m.access.RLock()
-	sortedOutbounds := m.sortedOutbounds
-	m.access.RUnlock()
+	m.mutation.Lock()
+	defer m.mutation.Unlock()
+	m.stage = stage
+	if stage == adapter.StartStateInitialize {
+		m.lifecycle = adapter.NewLifecycleGroup(scope)
+		m.referenceTracker = service.FromContext[adapter.DomainResolverReferenceTracker](scope.Context())
+	}
+	sortedOutbounds, err := sortOutbounds(m.collectOutboundsForSort())
+	if err != nil {
+		return err
+	}
 	for _, outbound := range sortedOutbounds {
 		lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
 		if !isLifecycle {
@@ -97,7 +136,7 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			prefix = "endpoint/"
 		}
 		name := prefix + outbound.Type() + "[" + outbound.Tag() + "]"
-		err := scope.Start(name, lifecycle, stage)
+		err = m.lifecycle.Start(name, lifecycle, stage)
 		if err != nil {
 			return err
 		}
@@ -159,14 +198,23 @@ func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
 func (m *Manager) Outbounds() []adapter.Outbound {
 	m.access.RLock()
 	defer m.access.RUnlock()
-	return m.outbounds
+	return append([]adapter.Outbound(nil), m.outbounds...)
 }
 
 func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {
 	m.access.RLock()
 	defer m.access.RUnlock()
-	outbound, found := m.outboundByTag[tag]
-	return outbound, found
+	return m.lookup(tag)
+}
+
+func (m *Manager) lookup(tag string) (adapter.Outbound, bool) {
+	if outbound, found := m.outboundByTag[tag]; found {
+		return outbound, true
+	}
+	if tag == "Compatible" && m.compatibleOutbound != nil {
+		return m.compatibleOutbound, true
+	}
+	return nil, false
 }
 
 func (m *Manager) Default() adapter.Outbound {
@@ -210,6 +258,124 @@ func (m *Manager) add(tag string, outbound adapter.Outbound, isEndpoint bool) er
 	m.outboundByTag[tag] = outbound
 	if !isEndpoint && m.firstOutbound == nil {
 		m.firstOutbound = outbound
+	}
+	return nil
+}
+
+// Replace prepares a provider node before publishing it. Static Create retains
+// its duplicate-tag validation.
+func (m *Manager) Replace(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
+	return m.replace(ctx, tag, false, options, logger, func() (adapter.Outbound, error) {
+		return m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	})
+}
+
+func (m *Manager) ReplaceEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, endpointType string, options any) error {
+	return m.replace(ctx, tag, true, options, logger, func() (adapter.Outbound, error) {
+		return m.endpointRegistry.Create(ctx, router, logger, tag, endpointType, options)
+	})
+}
+
+func (m *Manager) replace(ctx context.Context, tag string, isEndpoint bool, options any, logger log.ContextLogger, create func() (adapter.Outbound, error)) error {
+	m.mutation.Lock()
+	defer m.mutation.Unlock()
+	m.access.RLock()
+	isDerived := m.derivedTags[tag]
+	m.access.RUnlock()
+	if isDerived {
+		return E.New("cannot replace derived outbound tag: ", tag)
+	}
+	node, err := create()
+	if err != nil {
+		return err
+	}
+	if lifecycle, ok := node.(adapter.Lifecycle); ok && m.lifecycle != nil {
+		prefix := "outbound/"
+		if isEndpoint {
+			prefix = "endpoint/"
+		}
+		for _, stage := range adapter.ListStartStages {
+			if stage > m.stage {
+				break
+			}
+			if err = m.lifecycle.Start(prefix+node.Type()+"["+tag+"]", lifecycle, stage); err != nil {
+				return E.Errors(err, m.lifecycle.Remove(lifecycle))
+			}
+		}
+	}
+	m.access.Lock()
+	old := m.outboundByTag[tag]
+	if old == nil {
+		m.outbounds = append(m.outbounds, node)
+	} else {
+		for i, item := range m.outbounds {
+			if item == old {
+				m.outbounds[i] = node
+				break
+			}
+		}
+	}
+	m.outboundByTag[tag] = node
+	if m.defaultOutbound == old && old != nil {
+		m.defaultOutbound = node
+	}
+	m.access.Unlock()
+	if m.referenceTracker == nil {
+		m.referenceTracker = service.FromContext[adapter.DomainResolverReferenceTracker](ctx)
+	}
+	if m.referenceTracker != nil {
+		m.referenceTracker.UpdateDomainResolvers(tag, options)
+	}
+	if lifecycle, ok := old.(adapter.Lifecycle); ok && m.lifecycle != nil {
+		if closeErr := m.lifecycle.Remove(lifecycle); closeErr != nil {
+			if _, oldIsEndpoint := old.(adapter.Endpoint); oldIsEndpoint {
+				logger.Error(closeErr, "close replaced endpoint ", tag)
+			} else {
+				logger.Error(closeErr, "close replaced outbound ", tag)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Remove(tag string) error {
+	m.mutation.Lock()
+	defer m.mutation.Unlock()
+	m.access.Lock()
+	if m.derivedTags[tag] {
+		m.access.Unlock()
+		return E.New("cannot remove derived outbound tag: ", tag)
+	}
+	old := m.outboundByTag[tag]
+	if old == nil {
+		m.access.Unlock()
+		return nil
+	}
+	delete(m.outboundByTag, tag)
+	for i, item := range m.outbounds {
+		if item == old {
+			m.outbounds = append(m.outbounds[:i], m.outbounds[i+1:]...)
+			break
+		}
+	}
+	if m.defaultOutbound == old {
+		m.defaultOutbound = nil
+		for _, item := range m.outbounds {
+			if _, isEndpoint := item.(adapter.Endpoint); !isEndpoint {
+				m.defaultOutbound = item
+				break
+			}
+		}
+		if m.defaultOutbound == nil && len(m.outbounds) > 0 {
+			m.defaultOutbound = m.outbounds[0]
+		}
+	}
+	m.access.Unlock()
+	if m.referenceTracker != nil {
+		m.referenceTracker.RemoveDomainResolvers(tag)
+	}
+	if lifecycle, ok := old.(adapter.Lifecycle); ok && m.lifecycle != nil {
+		return m.lifecycle.Remove(lifecycle)
 	}
 	return nil
 }
