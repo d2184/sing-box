@@ -54,7 +54,11 @@ func NewRuleSetUpdater(ctx context.Context, logger logger.Logger, ruleSets []ada
 func (u *RuleSetUpdater) Start() {
 	u.startWatcher()
 	if len(u.ruleSets) > 0 {
-		go u.loopUpdate()
+		nextUpdates := make([]time.Time, len(u.ruleSets))
+		for i, ruleSet := range u.ruleSets {
+			nextUpdates[i] = ruleSet.UpdatedAt().Add(ruleSet.updateInterval)
+		}
+		go u.loopUpdate(nextUpdates)
 	}
 }
 
@@ -95,12 +99,8 @@ func (u *RuleSetUpdater) Close() error {
 	return common.Close(common.PtrOrNil(u.watcher))
 }
 
-func (u *RuleSetUpdater) loopUpdate() {
-	nextUpdates := make([]time.Time, len(u.ruleSets))
-	for i, ruleSet := range u.ruleSets {
-		nextUpdates[i] = ruleSet.lastUpdated.Add(ruleSet.updateInterval)
-	}
-	timer := time.NewTimer(0)
+func (u *RuleSetUpdater) loopUpdate(nextUpdates []time.Time) {
+	timer := time.NewTimer(waitUntilNext(nextUpdates))
 	defer timer.Stop()
 	for {
 		select {
@@ -108,15 +108,18 @@ func (u *RuleSetUpdater) loopUpdate() {
 			return
 		case <-timer.C:
 		}
-		now := time.Now()
 		var updated bool
 		for i, ruleSet := range u.ruleSets {
-			if now.Before(nextUpdates[i]) {
+			if next := ruleSet.UpdatedAt().Add(ruleSet.updateInterval); next.After(nextUpdates[i]) {
+				nextUpdates[i] = next
+			}
+			if time.Now().Before(nextUpdates[i]) {
 				continue
 			}
-			ruleSet.updateOnce()
-			nextUpdates[i] = now.Add(ruleSet.updateInterval)
-			updated = true
+			if ruleSet.updateOnce() {
+				updated = true
+			}
+			nextUpdates[i] = time.Now().Add(ruleSet.updateInterval)
 		}
 		if updated {
 			runtime.GC()
@@ -132,9 +135,5 @@ func waitUntilNext(nextUpdates []time.Time) time.Duration {
 			next = nextUpdate
 		}
 	}
-	wait := time.Until(next)
-	if wait < 0 {
-		return 0
-	}
-	return wait
+	return max(time.Until(next), 0)
 }
