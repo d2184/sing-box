@@ -14,6 +14,9 @@ type HeadlessRule interface {
 type Rule interface {
 	HeadlessRule
 	SimpleLifecycle
+	Disabled() bool
+	UUID() string
+	ChangeStatus()
 	Type() string
 	Action() RuleAction
 }
@@ -32,6 +35,10 @@ type DNSRule interface {
 type RuleAction interface {
 	Type() string
 	String() string
+}
+
+type RouteRuleStatusSource interface {
+	RegisterRuleStatusCallback(callback func()) func()
 }
 
 func IsFinalAction(action RuleAction) bool {
