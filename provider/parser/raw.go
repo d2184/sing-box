@@ -13,7 +13,7 @@ func ParseRawSubscription(ctx context.Context, content string) ([]option.Outboun
 	if base64Content, err := DecodeBase64URLSafe(content); err == nil {
 		servers, _ := parseRawSubscription(base64Content)
 		if len(servers) > 0 {
-			return servers, nil, err
+			return servers, nil, nil
 		}
 	}
 	outbounds, err := parseRawSubscription(content)
@@ -25,6 +25,10 @@ func parseRawSubscription(content string) ([]option.Outbound, error) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	linkList := strings.SplitSeq(content, "\n")
 	for linkLine := range linkList {
+		linkLine = strings.TrimSpace(linkLine)
+		if linkLine == "" {
+			continue
+		}
 		server, err := ParseSubscriptionLink(linkLine)
 		if err != nil {
 			continue
@@ -38,13 +42,16 @@ func parseRawSubscription(content string) ([]option.Outbound, error) {
 }
 
 func DecodeBase64URLSafe(content string) (string, error) {
-	s := strings.ReplaceAll(content, " ", "-")
+	s := strings.TrimSpace(content)
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, " ", "-")
 	s = strings.ReplaceAll(s, "/", "_")
 	s = strings.ReplaceAll(s, "+", "-")
 	s = strings.ReplaceAll(s, "=", "")
 	result, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return content, nil
+		return content, err
 	}
 	return string(result), nil
 }
