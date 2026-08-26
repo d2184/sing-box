@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -242,8 +243,11 @@ func (t *TuicOption) Build() any {
 		UDPRelayMode:                t.UdpRelayMode,
 		UDPOverStream:               t.UDPOverStream,
 		ZeroRTTHandshake:            t.ReduceRtt,
-		Heartbeat:                   badoption.Duration(t.HeartbeatInterval),
+		Heartbeat:                   badoption.Duration(time.Duration(t.HeartbeatInterval) * time.Millisecond),
 		OutboundTLSOptionsContainer: clashTLSOptions(t.Server, &t.TLSOptions),
+		QUICOptions: option.QUICOptions{
+			DisablePathMTUDiscovery: t.DisableMTUDiscovery,
+		},
 	}
 	if t.Ip != "" {
 		options.Server = t.Ip
@@ -299,6 +303,8 @@ func (v *VmessOption) Build() any {
 		}
 	case "packet":
 		v.PacketEncoding = "packetaddr"
+	case "none":
+		v.PacketEncoding = ""
 	}
 	return &option.VMessOutboundOptions{
 		DialerOptions:               v.DialerOptions.Build(),
@@ -348,6 +354,8 @@ func (v *VlessOption) Build() any {
 		}
 	case "packet":
 		v.PacketEncoding = "packetaddr"
+	case "none":
+		v.PacketEncoding = ""
 	}
 	return &option.VLESSOutboundOptions{
 		DialerOptions:               v.DialerOptions.Build(),
@@ -451,7 +459,7 @@ func (h *HysteriaOption) Build() any {
 		DialerOptions: h.DialerOptions.Build(),
 		ServerOptions: h.ServerOptions.Build(),
 		ServerPorts:   clashPorts(h.Ports),
-		HopInterval:   badoption.Duration(h.HopInterval),
+		HopInterval:   badoption.Duration(time.Duration(h.HopInterval) * time.Second),
 		Up:            clashSpeedToNetworkBytes(h.Up),
 		UpMbps:        h.UpSpeed,
 		Down:          clashSpeedToNetworkBytes(h.Down),
@@ -487,7 +495,7 @@ type Hysteria2Option struct {
 	ServerOptions     `yaml:",inline"`
 	TLSOptions        `yaml:",inline"`
 	Ports             string `yaml:"ports,omitempty"`
-	HopInterval       int    `yaml:"hop-interval,omitempty"`
+	HopInterval       string `yaml:"hop-interval,omitempty"`
 	Up                string `yaml:"up,omitempty"`
 	Down              string `yaml:"down,omitempty"`
 	Password          string `yaml:"password,omitempty"`
@@ -495,20 +503,24 @@ type Hysteria2Option struct {
 	ObfsPassword      string `yaml:"obfs-password,omitempty"`
 	ObfsMinPacketSize int    `yaml:"obfs-min-packet-size,omitempty"`
 	ObfsMaxPacketSize int    `yaml:"obfs-max-packet-size,omitempty"`
+	BBRProfile        string `yaml:"bbr-profile,omitempty"`
 }
 
 func (h *Hysteria2Option) Build() any {
 	h.TLS = true
+	hopInterval, hopIntervalMax := clashHopInterval(h.HopInterval)
 	return &option.Hysteria2OutboundOptions{
 		DialerOptions:               h.DialerOptions.Build(),
 		ServerOptions:               h.ServerOptions.Build(),
 		ServerPorts:                 clashPorts(h.Ports),
-		HopInterval:                 badoption.Duration(h.HopInterval),
+		HopInterval:                 hopInterval,
+		HopIntervalMax:              hopIntervalMax,
 		UpMbps:                      clashSpeedToIntMbps(h.Up),
 		DownMbps:                    clashSpeedToIntMbps(h.Down),
 		Obfs:                        clashHysteria2Obfs(h.Obfs, h.ObfsPassword, h.ObfsMinPacketSize, h.ObfsMaxPacketSize),
 		Password:                    h.Password,
 		OutboundTLSOptionsContainer: clashTLSOptions(h.Server, &h.TLSOptions),
+		BBRProfile:                  h.BBRProfile,
 	}
 }
 
@@ -577,18 +589,22 @@ type AnyTLSOption struct {
 	IdleSessionCheckInterval int    `yaml:"idle-session-check-interval,omitempty"`
 	IdleSessionTimeout       int    `yaml:"idle-session-timeout,omitempty"`
 	MinIdleSession           int    `yaml:"min-idle-session,omitempty"`
+	ClientMetadata           string `yaml:"client-metadata,omitempty"`
 }
 
 func (a *AnyTLSOption) Build() any {
 	a.TLS = true
+	dialerOptions := a.DialerOptions.Build()
+	dialerOptions.TCPFastOpen = false
 	return &option.AnyTLSOutboundOptions{
-		DialerOptions:               a.DialerOptions.Build(),
+		DialerOptions:               dialerOptions,
 		ServerOptions:               a.ServerOptions.Build(),
 		OutboundTLSOptionsContainer: clashTLSOptions(a.Server, &a.TLSOptions),
 		Password:                    a.Password,
-		IdleSessionCheckInterval:    badoption.Duration(a.IdleSessionCheckInterval),
-		IdleSessionTimeout:          badoption.Duration(a.IdleSessionTimeout),
+		IdleSessionCheckInterval:    badoption.Duration(time.Duration(a.IdleSessionCheckInterval) * time.Second),
+		IdleSessionTimeout:          badoption.Duration(time.Duration(a.IdleSessionTimeout) * time.Second),
 		MinIdleSession:              a.MinIdleSession,
+		ClientMetadata:              a.ClientMetadata,
 	}
 }
 
@@ -842,16 +858,21 @@ func (t *TLSOptions) Build() *option.OutboundTLSOptions {
 	if t == nil || !t.TLS {
 		return nil
 	}
+	utlsOptions := clashClientFingerprint(t.ClientFingerprint)
+	realityOptions := t.RealityOpts.Build()
+	if realityOptions != nil && realityOptions.Enabled && utlsOptions == nil {
+		utlsOptions = &option.OutboundUTLSOptions{Enabled: true}
+	}
 	return &option.OutboundTLSOptions{
 		Enabled:         t.TLS,
 		ServerName:      t.SNI,
 		Insecure:        t.SkipCertVerify,
 		ALPN:            t.ALPN,
-		UTLS:            clashClientFingerprint(t.ClientFingerprint),
+		UTLS:            utlsOptions,
 		Certificate:     trimStringArray(strings.Split(t.CustomCAString, "\n")),
 		CertificatePath: t.CustomCA,
 		ECH:             t.ECHOpts.Build(),
-		Reality:         t.RealityOpts.Build(),
+		Reality:         realityOptions,
 		KernelTx:        t.KernelTx,
 		KernelRx:        t.KernelRx,
 	}
@@ -964,7 +985,7 @@ func clashStringOption(options map[string]any, key string) string {
 
 func clashPluginName(plugin string) string {
 	switch plugin {
-	case "obfs":
+	case "obfs", "simple-obfs":
 		return "obfs-local"
 	}
 	return plugin
@@ -973,12 +994,14 @@ func clashPluginName(plugin string) string {
 func clashPluginOptions(plugin string, opts map[string]any) string {
 	options := make(shadowsocksPluginOptionsBuilder)
 	switch plugin {
-	case "obfs":
+	case "obfs", "simple-obfs":
 		options["obfs"] = opts["mode"]
 		options["obfs-host"] = opts["host"]
 	case "v2ray-plugin":
 		options["mode"] = opts["mode"]
-		options["tls"] = opts["tls"]
+		if tls, ok := opts["tls"].(bool); ok && tls {
+			options["tls"] = true
+		}
 		options["host"] = opts["host"]
 		options["path"] = opts["path"]
 	}
@@ -1016,6 +1039,27 @@ func clashStringList(list []string) string {
 	return ""
 }
 
+func clashHopInterval(value string) (badoption.Duration, badoption.Duration) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, 0
+	}
+	if before, after, ok := strings.Cut(value, "-"); ok {
+		minSec, err1 := strconv.Atoi(strings.TrimSpace(before))
+		maxSec, err2 := strconv.Atoi(strings.TrimSpace(after))
+		if err1 == nil && err2 == nil {
+			return badoption.Duration(time.Duration(minSec) * time.Second), badoption.Duration(time.Duration(maxSec) * time.Second)
+		}
+	}
+	if sec, err := strconv.Atoi(value); err == nil {
+		return badoption.Duration(time.Duration(sec) * time.Second), 0
+	}
+	if d, err := time.ParseDuration(value); err == nil {
+		return badoption.Duration(d), 0
+	}
+	return 0, 0
+}
+
 func clashSpeedToIntMbps(speed string) int {
 	if speed == "" {
 		return 0
@@ -1024,10 +1068,10 @@ func clashSpeedToIntMbps(speed string) int {
 		return num
 	}
 	networkBytes := byteformats.NetworkBytesCompat{}
-	if err := networkBytes.UnmarshalJSON([]byte(speed)); err != nil {
+	if err := networkBytes.UnmarshalJSON([]byte(strconv.Quote(speed))); err != nil {
 		return 0
 	}
-	return int(networkBytes.Value() / byteformats.MByte * 8)
+	return int(networkBytes.Value() * 8 / byteformats.MByte)
 }
 
 func clashSpeedToNetworkBytes(speed string) *byteformats.NetworkBytesCompat {
@@ -1038,7 +1082,7 @@ func clashSpeedToNetworkBytes(speed string) *byteformats.NetworkBytesCompat {
 	if num, err := strconv.Atoi(speed); err == nil {
 		speed = F.ToString(num, "Mbps")
 	}
-	if err := networkBytes.UnmarshalJSON([]byte(speed)); err != nil {
+	if err := networkBytes.UnmarshalJSON([]byte(strconv.Quote(speed))); err != nil {
 		return nil
 	}
 	return networkBytes
