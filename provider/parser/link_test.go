@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"testing"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,36 @@ func TestParseVMessLinkSNI(t *testing.T) {
 	options := outbound.Options.(*option.VMessOutboundOptions)
 	require.Equal(t, "192.0.2.1", options.Server)
 	require.Equal(t, "example.com", options.TLS.ServerName)
+}
+
+func TestParseVMessLinkURLStyle(t *testing.T) {
+	outbound, err := ParseSubscriptionLink("vmess://11111111-1111-1111-1111-111111111111@192.0.2.1:443?type=tcp#test")
+	require.NoError(t, err)
+
+	require.Equal(t, "test", outbound.Tag)
+	options := outbound.Options.(*option.VMessOutboundOptions)
+	require.Equal(t, "192.0.2.1", options.Server)
+	require.Equal(t, uint16(443), options.ServerPort)
+	require.Equal(t, "11111111-1111-1111-1111-111111111111", options.UUID)
+}
+
+func TestParseVMessLinkURLStyleWebsocket(t *testing.T) {
+	outbound, err := ParseSubscriptionLink("vmess://11111111-1111-1111-1111-111111111111@192.0.2.1:443?type=ws&host=example.com&path=/ws")
+	require.NoError(t, err)
+
+	options := outbound.Options.(*option.VMessOutboundOptions)
+	require.NotNil(t, options.Transport)
+	require.Equal(t, C.V2RayTransportTypeWebsocket, options.Transport.Type)
+	require.Equal(t, "/ws", options.Transport.WebsocketOptions.Path)
+}
+
+func TestParseVMessLinkURLStyleGRPC(t *testing.T) {
+	outbound, err := ParseSubscriptionLink("vmess://11111111-1111-1111-1111-111111111111@192.0.2.1:443?type=grpc")
+	require.NoError(t, err)
+
+	options := outbound.Options.(*option.VMessOutboundOptions)
+	require.NotNil(t, options.Transport)
+	require.Equal(t, C.V2RayTransportTypeGRPC, options.Transport.Type)
 }
 
 func TestParseVMessLinkHostServerNameFallback(t *testing.T) {
