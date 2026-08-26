@@ -248,6 +248,9 @@ func (t *TuicOption) Build() any {
 		ZeroRTTHandshake:            t.ReduceRtt,
 		Heartbeat:                   clashDuration(int64(t.HeartbeatInterval), time.Millisecond),
 		OutboundTLSOptionsContainer: clashTLSOptions(t.Server, &t.TLSOptions),
+		QUICOptions: option.QUICOptions{
+			DisablePathMTUDiscovery: t.DisableMTUDiscovery,
+		},
 	}
 	if t.Ip != "" {
 		options.Server = t.Ip
@@ -303,6 +306,8 @@ func (v *VmessOption) Build() any {
 		}
 	case "packet":
 		v.PacketEncoding = "packetaddr"
+	case "none":
+		v.PacketEncoding = ""
 	}
 	return &option.VMessOutboundOptions{
 		DialerOptions:               v.DialerOptions.Build(),
@@ -352,6 +357,8 @@ func (v *VlessOption) Build() any {
 		}
 	case "packet":
 		v.PacketEncoding = "packetaddr"
+	case "none":
+		v.PacketEncoding = ""
 	}
 	return &option.VLESSOutboundOptions{
 		DialerOptions:               v.DialerOptions.Build(),
@@ -499,6 +506,7 @@ type Hysteria2Option struct {
 	ObfsPassword      string                    `yaml:"obfs-password,omitempty"`
 	ObfsMinPacketSize int                       `yaml:"obfs-min-packet-size,omitempty"`
 	ObfsMaxPacketSize int                       `yaml:"obfs-max-packet-size,omitempty"`
+	BBRProfile        string                    `yaml:"bbr-profile,omitempty"`
 }
 
 func (h *Hysteria2Option) Build() any {
@@ -514,6 +522,7 @@ func (h *Hysteria2Option) Build() any {
 		Obfs:                        clashHysteria2Obfs(h.Obfs, h.ObfsPassword, h.ObfsMinPacketSize, h.ObfsMaxPacketSize),
 		Password:                    h.Password,
 		OutboundTLSOptionsContainer: clashTLSOptions(h.Server, &h.TLSOptions),
+		BBRProfile:                  h.BBRProfile,
 	}
 }
 
@@ -587,8 +596,10 @@ type AnyTLSOption struct {
 
 func (a *AnyTLSOption) Build() any {
 	a.TLS = true
+	dialerOptions := a.DialerOptions.Build()
+	dialerOptions.TCPFastOpen = false
 	return &option.AnyTLSOutboundOptions{
-		DialerOptions:               a.DialerOptions.Build(),
+		DialerOptions:               dialerOptions,
 		ServerOptions:               a.ServerOptions.Build(),
 		OutboundTLSOptionsContainer: clashTLSOptions(a.Server, &a.TLSOptions),
 		Password:                    a.Password,
@@ -999,16 +1010,21 @@ func (t *TLSOptions) Build() *option.OutboundTLSOptions {
 	if t == nil || !t.TLS {
 		return nil
 	}
+	utlsOptions := clashClientFingerprint(t.ClientFingerprint)
+	realityOptions := t.RealityOpts.Build()
+	if realityOptions != nil && realityOptions.Enabled && utlsOptions == nil {
+		utlsOptions = &option.OutboundUTLSOptions{Enabled: true}
+	}
 	return &option.OutboundTLSOptions{
 		Enabled:         t.TLS,
 		ServerName:      t.SNI,
 		Insecure:        t.SkipCertVerify,
 		ALPN:            t.ALPN,
-		UTLS:            clashClientFingerprint(t.ClientFingerprint),
+		UTLS:            utlsOptions,
 		Certificate:     trimStringArray(strings.Split(t.CustomCAString, "\n")),
 		CertificatePath: t.CustomCA,
 		ECH:             t.ECHOpts.Build(),
-		Reality:         t.RealityOpts.Build(),
+		Reality:         realityOptions,
 		KernelTx:        t.KernelTx,
 		KernelRx:        t.KernelRx,
 	}
@@ -1121,7 +1137,7 @@ func clashStringOption(options map[string]any, key string) string {
 
 func clashPluginName(plugin string) string {
 	switch plugin {
-	case "obfs":
+	case "obfs", "simple-obfs":
 		return "obfs-local"
 	}
 	return plugin
@@ -1130,12 +1146,14 @@ func clashPluginName(plugin string) string {
 func clashPluginOptions(plugin string, opts map[string]any) string {
 	options := make(shadowsocksPluginOptionsBuilder)
 	switch plugin {
-	case "obfs":
+	case "obfs", "simple-obfs":
 		options["obfs"] = opts["mode"]
 		options["obfs-host"] = opts["host"]
 	case "v2ray-plugin":
 		options["mode"] = opts["mode"]
-		options["tls"] = opts["tls"]
+		if tls, ok := opts["tls"].(bool); ok && tls {
+			options["tls"] = true
+		}
 		options["host"] = opts["host"]
 		options["path"] = opts["path"]
 	}
@@ -1181,10 +1199,10 @@ func clashSpeedToIntMbps(speed string) int {
 		return num
 	}
 	networkBytes := byteformats.NetworkBytesCompat{}
-	if err := networkBytes.UnmarshalJSON([]byte(speed)); err != nil {
+	if err := networkBytes.UnmarshalJSON([]byte(strconv.Quote(speed))); err != nil {
 		return 0
 	}
-	return int(networkBytes.Value() / byteformats.MByte * 8)
+	return int(networkBytes.Value() * 8 / byteformats.MByte)
 }
 
 func clashSpeedToNetworkBytes(speed string) *byteformats.NetworkBytesCompat {
@@ -1195,7 +1213,7 @@ func clashSpeedToNetworkBytes(speed string) *byteformats.NetworkBytesCompat {
 	if num, err := strconv.Atoi(speed); err == nil {
 		speed = F.ToString(num, "Mbps")
 	}
-	if err := networkBytes.UnmarshalJSON([]byte(speed)); err != nil {
+	if err := networkBytes.UnmarshalJSON([]byte(strconv.Quote(speed))); err != nil {
 		return nil
 	}
 	return networkBytes
