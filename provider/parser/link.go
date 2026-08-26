@@ -11,7 +11,6 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/byteformats"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
@@ -26,7 +25,7 @@ func ParseSubscriptionLink(link string) (option.Outbound, error) {
 		return option.Outbound{}, E.New("invalid link")
 	}
 
-	scheme := result[1]
+	scheme := strings.ToLower(result[1])
 	switch scheme {
 	case "tuic":
 		return parseTuicLink(link)
@@ -40,14 +39,10 @@ func ParseSubscriptionLink(link string) (option.Outbound, error) {
 		return parseHysteria2Link(link)
 	case "anytls":
 		return parseAnyTLSLink(link)
-	}
-	result[3], _ = DecodeBase64URLSafe(result[3])
-	link = strings.Join(result[1:], "")
-	switch scheme {
-	case "ss":
-		return parseShadowsocksLink(link)
 	case "vmess":
 		return parseVMessLink(link)
+	case "ss":
+		return parseShadowsocksLink(link)
 	default:
 		return option.Outbound{}, E.New("unsupported scheme: ", scheme)
 	}
@@ -99,9 +94,9 @@ func StringToType[T any](str string) T {
 
 func shadowsocksPluginName(plugin string) string {
 	if before, _, ok := strings.Cut(plugin, ";"); ok {
-		return before
+		plugin = before
 	}
-	return plugin
+	return clashPluginName(plugin)
 }
 
 func shadowsocksPluginOptions(plugin string) string {
@@ -156,7 +151,7 @@ func v2rayTransportWsPath(WebsocketOptions *option.V2RayWebsocketOptions, path s
 	WebsocketOptions.MaxEarlyData = uint32(maxEarlyData)
 }
 
-func v2rayTransportWs(host string, path string) option.V2RayWebsocketOptions {
+func v2rayTransportWs(host string, path string, earlyData string, earlyDataHeaderName string) option.V2RayWebsocketOptions {
 	var WebsocketOptions option.V2RayWebsocketOptions
 	if host != "" {
 		WebsocketOptions.Headers = StringToType[badoption.HTTPHeader](F.ToString("Host: ", host))
@@ -164,7 +159,31 @@ func v2rayTransportWs(host string, path string) option.V2RayWebsocketOptions {
 	if path != "" {
 		v2rayTransportWsPath(&WebsocketOptions, path)
 	}
+	if earlyData != "" && WebsocketOptions.MaxEarlyData == 0 {
+		if maxEarlyData, err := strconv.ParseUint(earlyData, 10, 32); err == nil {
+			WebsocketOptions.MaxEarlyData = uint32(maxEarlyData)
+			if WebsocketOptions.EarlyDataHeaderName == "" {
+				WebsocketOptions.EarlyDataHeaderName = "Sec-WebSocket-Protocol"
+			}
+		}
+	}
+	if earlyDataHeaderName != "" {
+		WebsocketOptions.EarlyDataHeaderName = earlyDataHeaderName
+	}
 	return WebsocketOptions
+}
+
+func parsePacketEncoding(value string) (string, bool) {
+	switch strings.ToLower(value) {
+	case "none", "":
+		return "", true
+	case "packet", "packetaddr":
+		return "packetaddr", true
+	case "xudp":
+		return "xudp", true
+	default:
+		return "", false
+	}
 }
 
 func v2rayHostTLSServerName(server string, host string) string {
@@ -186,25 +205,44 @@ func parseShadowsocksLink(link string) (option.Outbound, error) {
 	if err != nil {
 		return option.Outbound{}, err
 	}
+	tag := linkURL.Fragment
+	if linkURL.Port() == "" {
+		decoded, _ := DecodeBase64URLSafe(linkURL.Host)
+		if decodedURL, err := url.Parse("ss://" + decoded); err == nil && decodedURL.User != nil {
+			linkURL = decodedURL
+		}
+	}
 	if linkURL.User == nil || linkURL.User.Username() == "" {
 		return option.Outbound{}, E.New("missing user info")
 	}
 	var options option.ShadowsocksOutboundOptions
 	options.ServerOptions.Server = linkURL.Hostname()
 	options.ServerOptions.ServerPort = StringToType[uint16](linkURL.Port())
-	password, _ := linkURL.User.Password()
-	if password == "" {
-		return option.Outbound{}, E.New("bad user info")
+	if password, ok := linkURL.User.Password(); ok {
+		options.Method = linkURL.User.Username()
+		options.Password = password
+	} else {
+		decoded, _ := DecodeBase64URLSafe(linkURL.User.Username())
+		method, password, hasSeparator := strings.Cut(decoded, ":")
+		if !hasSeparator {
+			return option.Outbound{}, E.New("bad user info")
+		}
+		options.Method = method
+		options.Password = password
 	}
-	options.Method = linkURL.User.Username()
-	options.Password = password
-	plugin := linkURL.Query().Get("plugin")
+	query := linkURL.Query()
+	plugin := query.Get("plugin")
 	options.Plugin = shadowsocksPluginName(plugin)
 	options.PluginOptions = shadowsocksPluginOptions(plugin)
+	if value := query.Get("udp-over-tcp"); value == "1" || value == "true" {
+		options.UDPOverTCP = &option.UDPOverTCPOptions{Enabled: true}
+	} else if value = query.Get("uot"); value == "1" || value == "true" {
+		options.UDPOverTCP = &option.UDPOverTCPOptions{Enabled: true}
+	}
 
 	outbound := option.Outbound{
 		Type: C.TypeShadowsocks,
-		Tag:  linkURL.Fragment,
+		Tag:  tag,
 	}
 	outbound.Options = &options
 	return outbound, nil
@@ -248,7 +286,11 @@ func parseTuicLink(link string) (option.Outbound, error) {
 				options.ZeroRTTHandshake = true
 			}
 		case "heartbeat_interval":
-			options.Heartbeat = StringToType[badoption.Duration](value)
+			if d, err := time.ParseDuration(value); err == nil {
+				options.Heartbeat = badoption.Duration(d)
+			} else if ms, err := strconv.ParseInt(value, 10, 64); err == nil {
+				options.Heartbeat = badoption.Duration(time.Duration(ms) * time.Millisecond)
+			}
 		case "sni":
 			TLSOptions.ServerName = value
 		case "insecure", "skip-cert-verify", "allow_insecure":
@@ -281,9 +323,10 @@ func parseTuicLink(link string) (option.Outbound, error) {
 
 func parseVMessLink(link string) (option.Outbound, error) {
 	var proxy map[string]string
+	decoded, _ := DecodeBase64URLSafe(link[len("vmess://"):])
 	reg := regexp.MustCompile(`(\"[^:,]+?\"[ \t]*:[ \t]*)(\d+|true|false)`)
-	s := reg.ReplaceAllString(link, `$1"$2"`)
-	err := json.Unmarshal([]byte(s[8:]), &proxy)
+	s := reg.ReplaceAllString(decoded, `$1"$2"`)
+	err := json.Unmarshal([]byte(s), &proxy)
 	if err != nil {
 		proxy = make(map[string]string)
 		linkURL, err := url.Parse(link)
@@ -301,9 +344,11 @@ func parseVMessLink(link string) (option.Outbound, error) {
 			value := values[0]
 			switch key {
 			case "type":
-				if value == "http" {
+				switch strings.ToLower(value) {
+				case "tcp":
 					proxy["net"] = "tcp"
-					proxy["type"] = "http"
+				case "http", "h2", "ws", "grpc", "httpupgrade":
+					proxy["net"] = strings.ToLower(value)
 				}
 			case "encryption":
 				proxy["scy"] = value
@@ -341,18 +386,38 @@ func parseVMessLink(link string) (option.Outbound, error) {
 		case "id":
 			options.UUID = value
 		case "scy":
-			options.Security = value
+			if value != "" {
+				options.Security = value
+			}
 		case "aid":
 			options.AlterId, _ = strconv.Atoi(value)
-		case "packet_encoding":
-			options.PacketEncoding = value
+		case "packet_encoding", "packetEncoding":
+			if encoding, ok := parsePacketEncoding(value); ok {
+				options.PacketEncoding = encoding
+			}
 		case "xudp":
 			if value == "1" || value == "true" {
 				options.PacketEncoding = "xudp"
 			}
 		case "tls":
-			if value == "1" || value == "true" || value == "tls" {
+			if value == "1" || value == "true" || strings.EqualFold(value, "tls") {
 				TLSOptions.Enabled = true
+			}
+		case "security":
+			switch strings.ToLower(value) {
+			case "tls":
+				TLSOptions.Enabled = true
+			case "reality":
+				TLSOptions.Enabled = true
+				TLSOptions.Reality.Enabled = true
+			}
+		case "pbk":
+			TLSOptions.Reality.PublicKey = value
+		case "sid":
+			TLSOptions.Reality.ShortID = value
+		case "alpn":
+			if value != "" {
+				TLSOptions.ALPN = strings.Split(value, ",")
 			}
 		case "insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
@@ -373,30 +438,32 @@ func parseVMessLink(link string) (option.Outbound, error) {
 				},
 				GRPCOptions: option.V2RayGRPCOptions{},
 			}
-			switch value {
+			switch strings.ToLower(value) {
 			case "ws":
 				Transport.Type = C.V2RayTransportTypeWebsocket
-				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"])
-			case "h2":
+				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"], proxy["ed"], proxy["eh"])
+			case "h2", "http":
 				Transport.Type = C.V2RayTransportTypeHTTP
-				TLSOptions.Enabled = true
+				if strings.EqualFold(value, "h2") {
+					TLSOptions.Enabled = true
+				}
+				if method, exists := proxy["method"]; exists && method != "" {
+					Transport.HTTPOptions.Method = method
+				}
 				if host, exists := proxy["host"]; exists && host != "" {
-					Transport.HTTPOptions.Host = []string{host}
+					Transport.HTTPOptions.Host = strings.Split(host, ",")
 				}
 				if path, exists := proxy["path"]; exists && path != "" {
 					Transport.HTTPOptions.Path = path
 				}
 			case "tcp":
-				if tType, exists := proxy["type"]; exists {
-					if tType != "http" {
-						continue
-					}
+				if strings.EqualFold(proxy["type"], "http") || strings.EqualFold(proxy["headerType"], "http") {
 					Transport.Type = C.V2RayTransportTypeHTTP
 					if method, exists := proxy["method"]; exists {
 						Transport.HTTPOptions.Method = method
 					}
 					if host, exists := proxy["host"]; exists && host != "" {
-						Transport.HTTPOptions.Host = []string{host}
+						Transport.HTTPOptions.Host = strings.Split(host, ",")
 					}
 					if path, exists := proxy["path"]; exists && path != "" {
 						Transport.HTTPOptions.Path = path
@@ -404,11 +471,29 @@ func parseVMessLink(link string) (option.Outbound, error) {
 					if headers, exists := proxy["headers"]; exists {
 						Transport.HTTPOptions.Headers = StringToType[badoption.HTTPHeader](headers)
 					}
+				} else {
+					continue
 				}
 			case "grpc":
 				Transport.Type = C.V2RayTransportTypeGRPC
-				if host, exists := proxy["host"]; exists && host != "" {
+				// Prefer serviceName, then path (V2RayN VMess JSON), then host for gRPC
+				if serviceName, exists := proxy["serviceName"]; exists && serviceName != "" {
+					Transport.GRPCOptions.ServiceName = serviceName
+				} else if path, exists := proxy["path"]; exists && path != "" {
+					Transport.GRPCOptions.ServiceName = path
+				} else if host, exists := proxy["host"]; exists && host != "" {
 					Transport.GRPCOptions.ServiceName = host
+				}
+			case "httpupgrade":
+				Transport.Type = C.V2RayTransportTypeHTTPUpgrade
+				if host, exists := proxy["host"]; exists && host != "" {
+					Transport.HTTPUpgradeOptions.Host = host
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					Transport.HTTPUpgradeOptions.Path = path
+				}
+				if headers, exists := proxy["headers"]; exists {
+					Transport.HTTPUpgradeOptions.Headers = StringToType[badoption.HTTPHeader](headers)
 				}
 			default:
 				continue
@@ -420,12 +505,12 @@ func parseVMessLink(link string) (option.Outbound, error) {
 			}
 		}
 	}
-	if TLSOptions.Enabled && proxy["sni"] == "" {
-		transportType := proxy["net"]
-		if transportType == "h2" || transportType == "tcp" && proxy["type"] == "http" {
+	if TLSOptions.Enabled && !TLSOptions.Reality.Enabled && proxy["sni"] == "" {
+		transportType := strings.ToLower(proxy["net"])
+		if transportType == "h2" || transportType == "tcp" && (strings.EqualFold(proxy["type"], "http") || strings.EqualFold(proxy["headerType"], "http")) {
 			transportType = "http"
 		}
-		if transportType == "ws" || transportType == "http" {
+		if transportType == "ws" || transportType == "http" || transportType == "httpupgrade" {
 			if serverName := v2rayHostTLSServerName(proxy["add"], proxy["host"]); serverName != "" {
 				TLSOptions.ServerName = serverName
 			}
@@ -433,6 +518,9 @@ func parseVMessLink(link string) (option.Outbound, error) {
 	}
 	if serverName := proxy["sni"]; serverName != "" {
 		TLSOptions.ServerName = serverName
+	}
+	if TLSOptions.Reality.Enabled {
+		TLSOptions.UTLS.Enabled = true
 	}
 	if TLSOptions.Enabled {
 		options.TLS = &TLSOptions
@@ -479,12 +567,29 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 				},
 				GRPCOptions: option.V2RayGRPCOptions{},
 			}
-			switch value {
+			switch strings.ToLower(value) {
 			case "ws":
 				Transport.Type = C.V2RayTransportTypeWebsocket
-				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"])
-			case "http":
+				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"], proxy["ed"], proxy["eh"])
+			case "http", "h2":
 				Transport.Type = C.V2RayTransportTypeHTTP
+				if method, exists := proxy["method"]; exists && method != "" {
+					Transport.HTTPOptions.Method = method
+				}
+				if host, exists := proxy["host"]; exists && host != "" {
+					Transport.HTTPOptions.Host = strings.Split(host, ",")
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					Transport.HTTPOptions.Path = path
+				}
+			case "tcp":
+				if !strings.EqualFold(proxy["headerType"], "http") {
+					continue
+				}
+				Transport.Type = C.V2RayTransportTypeHTTP
+				if method, exists := proxy["method"]; exists && method != "" {
+					Transport.HTTPOptions.Method = method
+				}
 				if host, exists := proxy["host"]; exists && host != "" {
 					Transport.HTTPOptions.Host = strings.Split(host, ",")
 				}
@@ -496,12 +601,20 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 				if serviceName, exists := proxy["serviceName"]; exists && serviceName != "" {
 					Transport.GRPCOptions.ServiceName = serviceName
 				}
+			case "httpupgrade":
+				Transport.Type = C.V2RayTransportTypeHTTPUpgrade
+				if host, exists := proxy["host"]; exists && host != "" {
+					Transport.HTTPUpgradeOptions.Host = host
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					Transport.HTTPUpgradeOptions.Path = path
+				}
 			default:
 				continue
 			}
 			options.Transport = &Transport
 		case "security":
-			switch value {
+			switch strings.ToLower(value) {
 			case "tls":
 				TLSOptions.Enabled = true
 			case "reality":
@@ -512,16 +625,24 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
-		case "serviceName", "sni", "peer":
+		case "sni", "peer":
 			TLSOptions.ServerName = value
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			if value != "" {
+				TLSOptions.ALPN = strings.Split(value, ",")
+			}
 		case "fp":
-			TLSOptions.UTLS.Enabled = true
-			TLSOptions.UTLS.Fingerprint = value
+			if value != "" {
+				TLSOptions.UTLS.Enabled = true
+				TLSOptions.UTLS.Fingerprint = value
+			}
 		case "flow":
-			if value == "xtls-rprx-vision" {
+			if strings.EqualFold(value, "xtls-rprx-vision") {
 				options.Flow = "xtls-rprx-vision"
+			}
+		case "packetEncoding", "packet_encoding":
+			if encoding, ok := parsePacketEncoding(value); ok {
+				options.PacketEncoding = &encoding
 			}
 		case "pbk":
 			TLSOptions.Reality.PublicKey = value
@@ -533,9 +654,12 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 			}
 		}
 	}
-	if proxy["security"] == "tls" && proxy["sni"] == "" && proxy["peer"] == "" && proxy["serviceName"] == "" {
-		transportType := proxy["type"]
-		if transportType == "ws" || transportType == "http" {
+	if strings.EqualFold(proxy["security"], "tls") && proxy["sni"] == "" && proxy["peer"] == "" {
+		transportType := strings.ToLower(proxy["type"])
+		if transportType == "h2" || transportType == "tcp" && strings.EqualFold(proxy["headerType"], "http") {
+			transportType = "http"
+		}
+		if transportType == "ws" || transportType == "http" || transportType == "httpupgrade" {
 			if serverName := v2rayHostTLSServerName(options.Server, proxy["host"]); serverName != "" {
 				TLSOptions.ServerName = serverName
 			}
@@ -543,6 +667,9 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 	}
 	if serverName := proxy["sni"]; serverName != "" {
 		TLSOptions.ServerName = serverName
+	}
+	if TLSOptions.Reality.Enabled {
+		TLSOptions.UTLS.Enabled = true
 	}
 	outbound := option.Outbound{
 		Type: C.TypeVLESS,
@@ -585,7 +712,7 @@ func parseTrojanLink(link string) (option.Outbound, error) {
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
-		case "serviceName", "sni", "peer":
+		case "sni", "peer":
 			TLSOptions.ServerName = value
 		case "alpn":
 			TLSOptions.ALPN = strings.Split(value, ",")
@@ -604,14 +731,36 @@ func parseTrojanLink(link string) (option.Outbound, error) {
 				},
 				GRPCOptions: option.V2RayGRPCOptions{},
 			}
-			switch value {
+			switch strings.ToLower(value) {
 			case "ws":
 				Transport.Type = C.V2RayTransportTypeWebsocket
-				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"])
+				Transport.WebsocketOptions = v2rayTransportWs(proxy["host"], proxy["path"], proxy["ed"], proxy["eh"])
+			case "http", "h2":
+				Transport.Type = C.V2RayTransportTypeHTTP
+				if method, exists := proxy["method"]; exists && method != "" {
+					Transport.HTTPOptions.Method = method
+				}
+				if host, exists := proxy["host"]; exists && host != "" {
+					Transport.HTTPOptions.Host = strings.Split(host, ",")
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					Transport.HTTPOptions.Path = path
+				}
 			case "grpc":
 				Transport.Type = C.V2RayTransportTypeGRPC
+				// Support both grpc-service-name and serviceName for compatibility
 				if serviceName, exists := proxy["grpc-service-name"]; exists && serviceName != "" {
 					Transport.GRPCOptions.ServiceName = serviceName
+				} else if serviceName, exists := proxy["serviceName"]; exists && serviceName != "" {
+					Transport.GRPCOptions.ServiceName = serviceName
+				}
+			case "httpupgrade":
+				Transport.Type = C.V2RayTransportTypeHTTPUpgrade
+				if host, exists := proxy["host"]; exists && host != "" {
+					Transport.HTTPUpgradeOptions.Host = host
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					Transport.HTTPUpgradeOptions.Path = path
 				}
 			default:
 				continue
@@ -661,14 +810,12 @@ func parseHysteriaLink(link string) (option.Outbound, error) {
 		case "ca_str":
 			TLSOptions.Certificate = strings.Split(value, "\n")
 		case "up":
-			options.Up = &byteformats.NetworkBytesCompat{}
-			options.Up.UnmarshalJSON([]byte(value))
-		case "up_mbps":
+			options.Up = clashSpeedToNetworkBytes(value)
+		case "up_mbps", "upmbps":
 			options.UpMbps, _ = strconv.Atoi(value)
 		case "down":
-			options.Down = &byteformats.NetworkBytesCompat{}
-			options.Down.UnmarshalJSON([]byte(value))
-		case "down_mbps":
+			options.Down = clashSpeedToNetworkBytes(value)
+		case "down_mbps", "downmbps":
 			options.DownMbps, _ = strconv.Atoi(value)
 		case "obfs", "obfsParam":
 			options.Obfs = value
@@ -691,8 +838,41 @@ func parseHysteriaLink(link string) (option.Outbound, error) {
 	return outbound, nil
 }
 
+func splitHysteria2Ports(line string) (string, string) {
+	i := strings.Index(line, "://")
+	if i < 0 {
+		return line, ""
+	}
+	head, rest := line[:i+3], line[i+3:]
+	auth, tail := rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		auth, tail = rest[:j], rest[j:]
+	}
+	userinfo := ""
+	if at := strings.LastIndex(auth, "@"); at >= 0 {
+		userinfo, auth = auth[:at+1], auth[at+1:]
+	}
+	colon := strings.LastIndex(auth, ":")
+	if colon < 0 || colon < strings.LastIndex(auth, "]") {
+		return line, ""
+	}
+	host, ports := auth[:colon], auth[colon+1:]
+	if !strings.ContainsAny(ports, ",-") {
+		return line, ""
+	}
+	first := ports
+	if k := strings.IndexAny(ports, ",-"); k >= 0 {
+		first = ports[:k]
+	}
+	if first == "" {
+		return line, ""
+	}
+	return head + userinfo + host + ":" + first + tail, ports
+}
+
 func parseHysteria2Link(link string) (option.Outbound, error) {
-	linkURL, err := url.Parse(link)
+	hopLine, authorityPorts := splitHysteria2Ports(link)
+	linkURL, err := url.Parse(hopLine)
 	if err != nil {
 		return option.Outbound{}, err
 	}
@@ -708,18 +888,25 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 	options.Server = linkURL.Hostname()
 	TLSOptions.ServerName = linkURL.Hostname()
 	if linkURL.User != nil {
-		options.Password = linkURL.User.Username()
+		if auth, err := url.PathUnescape(linkURL.User.String()); err == nil {
+			options.Password = auth
+		} else {
+			options.Password = linkURL.User.String()
+		}
 	}
 	if linkURL.Port() != "" {
 		options.ServerPort = StringToType[uint16](linkURL.Port())
+	}
+	if authorityPorts != "" {
+		options.ServerPorts = clashPorts(authorityPorts)
 	}
 	for key, values := range linkURL.Query() {
 		value := values[0]
 		switch key {
 		case "up":
-			options.UpMbps, _ = strconv.Atoi(value)
+			options.UpMbps = clashSpeedToIntMbps(value)
 		case "down":
-			options.DownMbps, _ = strconv.Atoi(value)
+			options.DownMbps = clashSpeedToIntMbps(value)
 		case "mport":
 			options.ServerPorts = clashPorts(value)
 		case "obfs":
@@ -728,9 +915,6 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 				Obfs.Type = "salamander"
 			case "gecko":
 				Obfs.Type = "gecko"
-			}
-			if Obfs.Type != "" {
-				options.Obfs = Obfs
 			}
 		case "obfs-password":
 			Obfs.Password = value
@@ -744,7 +928,13 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
+		case "alpn":
+			TLSOptions.ALPN = strings.Split(value, ",")
 		}
+	}
+	// Set Obfs only if type was explicitly specified
+	if Obfs.Type != "" {
+		options.Obfs = Obfs
 	}
 	outbound := option.Outbound{
 		Type: C.TypeHysteria2,
@@ -773,7 +963,13 @@ func parseAnyTLSLink(link string) (option.Outbound, error) {
 	options.Server = linkURL.Hostname()
 	TLSOptions.ServerName = linkURL.Hostname()
 	options.ServerPort = StringToType[uint16](linkURL.Port())
-	options.Password = linkURL.User.Username()
+	// AnyTLS URI scheme stores the password in the userinfo part (username position)
+	// If a password field exists, use it; otherwise use the username as password
+	if password, hasPassword := linkURL.User.Password(); hasPassword {
+		options.Password = password
+	} else {
+		options.Password = linkURL.User.Username()
+	}
 	proxy := map[string]string{}
 	for key, values := range linkURL.Query() {
 		value := values[0]
@@ -792,10 +988,6 @@ func parseAnyTLSLink(link string) (option.Outbound, error) {
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value
-		case "tfo", "tcp-fast-open", "tcp_fast_open":
-			if value == "1" || value == "true" {
-				options.TCPFastOpen = true
-			}
 		}
 	}
 	outbound := option.Outbound{
