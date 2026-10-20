@@ -13,20 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestProviderRemotePathConflict(t *testing.T) {
-	var options ProviderRemoteOptions
-	err := json.Unmarshal([]byte(`{
-		"url": "https://example.com/provider.json",
-		"path": "provider.json",
-		"initial_path": "initial-provider.json"
-	}`), &options)
-	require.ErrorContains(t, err, "path and initial_path are mutually exclusive")
-}
-
-func TestProviderRemoteSinglePath(t *testing.T) {
+func TestProviderRemotePath(t *testing.T) {
 	for _, content := range []string{
+		`{"url":"https://example.com/provider.json"}`,
 		`{"url":"https://example.com/provider.json","path":"provider.json"}`,
-		`{"url":"https://example.com/provider.json","initial_path":"initial-provider.json"}`,
 	} {
 		var options ProviderRemoteOptions
 		require.NoError(t, json.Unmarshal([]byte(content), &options))
@@ -125,14 +115,11 @@ func TestProviderOverrideEndpointSchema(t *testing.T) {
 
 	remoteDoc := unmarshalSchema(t, reflect.TypeFor[ProviderRemoteOptions]())
 	remoteRoot := resolveRoot(t, remoteDoc)
-	variants := remoteRoot["oneOf"].([]any)
-	require.Len(t, variants, 3)
-	for _, rawVariant := range variants {
-		variant := rawVariant.(map[string]any)
-		props := variant["properties"].(map[string]any)
-		prop := props["override_endpoint"].(map[string]any)
-		require.Equal(t, "#/$defs/OverrideEndpointOptions", prop["$ref"])
-	}
+	remoteProps := remoteRoot["properties"].(map[string]any)
+	remoteProp := remoteProps["override_endpoint"].(map[string]any)
+	require.Equal(t, "#/$defs/OverrideEndpointOptions", remoteProp["$ref"])
+	require.Contains(t, remoteProps, "path")
+	require.NotContains(t, remoteProps, "initial_path")
 
 	inlineDoc := unmarshalSchema(t, reflect.TypeFor[ProviderInlineOptions]())
 	inlineRoot := resolveRoot(t, inlineDoc)
