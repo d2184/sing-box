@@ -155,10 +155,11 @@ func (s *ProviderLocal) reloadFile(path string) error {
 		return closeErr
 	}
 	s.lastUpdated = fileInfo.ModTime()
-	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, string(content), s.overrideDialer, s.overrideEndpoint, s.Tag())
+	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, string(content))
 	if err != nil {
 		return err
 	}
+	outboundOpts, endpointOpts = parser.ApplyOverrides(outboundOpts, endpointOpts, s.overrideDialer, s.overrideEndpoint, s.Tag())
 	updateErr := s.UpdateNodes(outboundOpts, endpointOpts)
 	s.UpdateGroups()
 	if updateErr != nil {
