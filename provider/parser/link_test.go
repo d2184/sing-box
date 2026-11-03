@@ -248,3 +248,19 @@ func TestParseHysteria2LinkDisableSNI(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSubscriptionHysteria2DialerOverridePreservesTLS(t *testing.T) {
+	const link = "hy2://password@192.0.2.1:443?sni=cert.example&disable_sni=1#hy2-node"
+	resolver := &option.DomainResolveOptions{Server: "dns-provider"}
+	outbounds, endpoints, err := ParseSubscription(t.Context(), link)
+	require.NoError(t, err)
+	outbounds, endpoints = ApplyOverrides(outbounds, endpoints, &option.OverrideDialerOptions{DomainResolver: resolver}, nil, "p")
+	require.Empty(t, endpoints)
+	require.Len(t, outbounds, 1)
+	options := outbounds[0].Options.(*option.Hysteria2OutboundOptions)
+	require.Equal(t, resolver, options.DomainResolver)
+	require.NotNil(t, options.TLS)
+	require.True(t, options.TLS.Enabled)
+	require.True(t, options.TLS.DisableSNI)
+	require.Equal(t, "cert.example", options.TLS.ServerName)
+}
