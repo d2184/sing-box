@@ -232,6 +232,147 @@ func TestURLTestCancellationPreservesHistory(t *testing.T) {
 	require.Same(t, initial, history.LoadURLTestHistory(leaf.tag))
 }
 
+func TestURLTestNotifiesOnceForMultipleLeaves(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	leaf1 := &recursiveURLTestOutbound{tag: "leaf1"}
+	leaf2 := &recursiveURLTestOutbound{tag: "leaf2"}
+	leaf3 := &recursiveURLTestOutbound{tag: "leaf3", dial: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+		return nil, errors.New("dial failed")
+	}}
+	manager := &recursiveURLTestOutboundManager{outbounds: make(map[string]adapter.Outbound)}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(leaf3.tag, &adapter.URLTestHistory{Time: time.Now(), Delay: 50})
+	subscriber := observable.NewSubscriber[struct{}](16)
+	history.AddUpdateHook(subscriber)
+	notifications, _ := subscriber.Subscription()
+
+	subGroup := newURLTestForRecursiveTest("sub", server.URL, manager, history, leaf1, leaf2)
+	rootGroup := newURLTestForRecursiveTest("root", server.URL, manager, history, subGroup, leaf3)
+	manager.outbounds[leaf1.tag] = leaf1
+	manager.outbounds[leaf2.tag] = leaf2
+	manager.outbounds[leaf3.tag] = leaf3
+	manager.outbounds[subGroup.Tag()] = subGroup
+	manager.outbounds[rootGroup.Tag()] = rootGroup
+
+	result, err := rootGroup.URLTest(context.Background())
+	require.NoError(t, err)
+	require.Contains(t, result, leaf1.tag)
+	require.Contains(t, result, leaf2.tag)
+	require.Contains(t, result, subGroup.Tag())
+	require.NotContains(t, result, leaf3.tag)
+	require.Nil(t, history.LoadURLTestHistory(leaf3.tag))
+	require.Len(t, notifications, 1)
+}
+
+func TestURLTestDeduplicatesDiamondNestedGroups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	leaf := &recursiveURLTestOutbound{tag: "leaf", dial: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, destination.String())
+	}}
+	manager := &recursiveURLTestOutboundManager{outbounds: make(map[string]adapter.Outbound)}
+	history := urltest.NewHistoryStorage()
+	sharedGroup := newURLTestForRecursiveTest("shared", server.URL, manager, history, leaf)
+	firstGroup := newURLTestForRecursiveTest("first", server.URL, manager, history, sharedGroup)
+	secondGroup := newURLTestForRecursiveTest("second", server.URL, manager, history, sharedGroup)
+	manager.outbounds[leaf.tag] = leaf
+	manager.outbounds[sharedGroup.Tag()] = sharedGroup
+	manager.outbounds[firstGroup.Tag()] = firstGroup
+	manager.outbounds[secondGroup.Tag()] = secondGroup
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan map[string]uint16, 1)
+	go func() {
+		done <- URLTestOutbounds(ctx, manager, history, log.NewNOPFactory().Logger(), []adapter.Outbound{firstGroup, secondGroup}, "", time.Hour, true)
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("test did not start")
+	}
+	close(release)
+	var result map[string]uint16
+	select {
+	case result = <-done:
+	case <-ctx.Done():
+		t.Fatal("test did not finish")
+	}
+	require.EqualValues(t, 1, leaf.dialCount.Load())
+	require.Contains(t, result, leaf.tag)
+	require.Contains(t, result, sharedGroup.Tag())
+	require.Contains(t, result, firstGroup.Tag())
+	require.Contains(t, result, secondGroup.Tag())
+	require.Same(t, leaf, sharedGroup.Selected(N.NetworkTCP))
+	require.Same(t, sharedGroup, firstGroup.Selected(N.NetworkTCP))
+	require.Same(t, sharedGroup, secondGroup.Selected(N.NetworkTCP))
+}
+
+func TestURLTestDeduplicatesEmptyAndDefaultURL(t *testing.T) {
+	leaf := &recursiveURLTestOutbound{tag: "leaf", dial: func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+		return nil, errors.New("dial failed")
+	}}
+	manager := &recursiveURLTestOutboundManager{outbounds: make(map[string]adapter.Outbound)}
+	history := urltest.NewHistoryStorage()
+	firstGroup := newURLTestForRecursiveTest("first", "", manager, history, leaf)
+	secondGroup := newURLTestForRecursiveTest("second", urltest.DefaultURL, manager, history, leaf)
+	manager.outbounds[leaf.tag] = leaf
+	manager.outbounds[firstGroup.Tag()] = firstGroup
+	manager.outbounds[secondGroup.Tag()] = secondGroup
+
+	URLTestOutbounds(context.Background(), manager, history, log.NewNOPFactory().Logger(), []adapter.Outbound{firstGroup, secondGroup}, "", time.Hour, true)
+
+	require.EqualValues(t, 1, leaf.dialCount.Load())
+}
+
+func TestURLTestSessionPanicReturnsErrorToWaiters(t *testing.T) {
+	_, session := urlTestSessionFromContext(context.Background())
+	key := urlTestSessionKey{tag: "leaf", link: urltest.DefaultURL}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() {
+			panicked <- recover()
+		}()
+		session.test(context.Background(), key, func() urlTestResult {
+			close(started)
+			<-release
+			panic("boom")
+		})
+	}()
+	<-started
+	waiterResult := make(chan urlTestResult, 1)
+	go func() {
+		waiterResult <- session.test(context.Background(), key, func() urlTestResult {
+			t.Error("waiter should not execute test")
+			return urlTestResult{}
+		})
+	}()
+	close(release)
+	require.Equal(t, "boom", <-panicked)
+	result := <-waiterResult
+	require.Error(t, result.err)
+}
+
 func TestURLTestSelectionKeepsCurrentWithinTolerance(t *testing.T) {
 	current := &recursiveURLTestOutbound{tag: "current"}
 	candidate := &recursiveURLTestOutbound{tag: "candidate"}

@@ -232,11 +232,11 @@ func (s *URLTest) References() ([]string, []string) {
 }
 
 func (s *URLTest) URLTest(ctx context.Context) (map[string]uint16, error) {
-	return s.group.URLTest(ctx)
+	return s.urlTest(ctx, true)
 }
 
 func (s *URLTest) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
-	return s.group.urlTest(ctx, force)
+	return s.group.urlTest(withURLTestGroupInPath(ctx, s.Tag()), force)
 }
 
 func (s *URLTest) CheckOutbounds() {
@@ -553,9 +553,12 @@ func (g *URLTestGroup) urlTestWait(ctx context.Context, force bool) (map[string]
 }
 
 func (g *URLTestGroup) urlTestLocked(ctx context.Context, force bool) (map[string]uint16, error) {
+	ctx, session := urlTestSessionFromContext(ctx)
+	session.enter()
+	defer session.leave(g.history)
 	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, g.loadOutbounds(), g.link, g.interval, force)
 	if ctx.Err() == nil && g.performUpdateCheck() {
-		g.history.NotifyUpdated()
+		session.markUpdated()
 	}
 	return result, nil
 }
@@ -575,12 +578,34 @@ type urlTestSessionCall struct {
 	result urlTestResult
 }
 
-type urlTestSession struct {
-	access sync.Mutex
-	calls  map[urlTestSessionKey]*urlTestSessionCall
+type urlTestGroupSessionKey struct {
+	tag   string
+	force bool
 }
 
-type urlTestSessionContextKey struct{}
+type urlTestGroupSessionCall struct {
+	done   chan struct{}
+	result map[string]uint16
+	err    error
+}
+
+type urlTestSession struct {
+	access     sync.Mutex
+	calls      map[urlTestSessionKey]*urlTestSessionCall
+	groupCalls map[urlTestGroupSessionKey]*urlTestGroupSessionCall
+	active     atomic.Int32
+	updated    atomic.Bool
+}
+
+type (
+	urlTestSessionContextKey   struct{}
+	urlTestGroupPathContextKey struct{}
+)
+
+type urlTestGroupPath struct {
+	tag    string
+	parent *urlTestGroupPath
+}
 
 type recursiveURLTestGroup interface {
 	adapter.OutboundGroup
@@ -591,11 +616,48 @@ func urlTestSessionFromContext(ctx context.Context) (context.Context, *urlTestSe
 	if session, loaded := ctx.Value(urlTestSessionContextKey{}).(*urlTestSession); loaded {
 		return ctx, session
 	}
-	session := &urlTestSession{calls: make(map[urlTestSessionKey]*urlTestSessionCall)}
+	session := &urlTestSession{
+		calls:      make(map[urlTestSessionKey]*urlTestSessionCall),
+		groupCalls: make(map[urlTestGroupSessionKey]*urlTestGroupSessionCall),
+	}
 	return context.WithValue(ctx, urlTestSessionContextKey{}, session), session
 }
 
-func (s *urlTestSession) test(ctx context.Context, key urlTestSessionKey, test func() urlTestResult) (result urlTestResult) {
+func hasURLTestGroupInPath(ctx context.Context, tag string) bool {
+	for path, loaded := ctx.Value(urlTestGroupPathContextKey{}).(*urlTestGroupPath); loaded && path != nil; path = path.parent {
+		if path.tag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func withURLTestGroupInPath(ctx context.Context, tag string) context.Context {
+	if hasURLTestGroupInPath(ctx, tag) {
+		return ctx
+	}
+	parent, _ := ctx.Value(urlTestGroupPathContextKey{}).(*urlTestGroupPath)
+	return context.WithValue(ctx, urlTestGroupPathContextKey{}, &urlTestGroupPath{
+		tag:    tag,
+		parent: parent,
+	})
+}
+
+func (s *urlTestSession) enter() {
+	s.active.Add(1)
+}
+
+func (s *urlTestSession) markUpdated() {
+	s.updated.Store(true)
+}
+
+func (s *urlTestSession) leave(history *urltest.HistoryStorage) {
+	if s.active.Add(-1) == 0 && history != nil && s.updated.Swap(false) {
+		history.NotifyUpdated()
+	}
+}
+
+func (s *urlTestSession) test(ctx context.Context, key urlTestSessionKey, test func() urlTestResult) urlTestResult {
 	s.access.Lock()
 	call, loaded := s.calls[key]
 	if !loaded {
@@ -611,11 +673,47 @@ func (s *urlTestSession) test(ctx context.Context, key urlTestSessionKey, test f
 			return urlTestResult{err: ctx.Err()}
 		}
 	}
+	completed := false
 	defer func() {
-		call.result = result
+		if !completed {
+			call.result = urlTestResult{err: E.New("url test failed")}
+		}
 		close(call.done)
 	}()
-	return test()
+	result := test()
+	call.result = result
+	completed = true
+	return result
+}
+
+func (s *urlTestSession) testGroup(ctx context.Context, key urlTestGroupSessionKey, test func() (map[string]uint16, error)) (map[string]uint16, error) {
+	s.access.Lock()
+	call, loaded := s.groupCalls[key]
+	if !loaded {
+		call = &urlTestGroupSessionCall{done: make(chan struct{})}
+		s.groupCalls[key] = call
+	}
+	s.access.Unlock()
+	if loaded {
+		select {
+		case <-call.done:
+			return call.result, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			call.err = E.New("url test group failed")
+		}
+		close(call.done)
+	}()
+	result, err := test()
+	call.result = result
+	call.err = err
+	completed = true
+	return result, err
 }
 
 type urlTestBatch struct {
@@ -633,6 +731,8 @@ type urlTestBatch struct {
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
 	ctx, session := urlTestSessionFromContext(ctx)
+	session.enter()
+	defer session.leave(history)
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
@@ -663,13 +763,21 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 		}
 		switch nested := detour.(type) {
 		case recursiveURLTestGroup:
+			if hasURLTestGroupInPath(b.ctx, tag) {
+				continue
+			}
 			b.checked[tag] = true
 			b.groups = append(b.groups, nested)
+			nestedCtx := withURLTestGroupInPath(b.ctx, tag)
 			b.batch.Go(tag, func() (any, error) {
-				nestedResult, _ := nested.urlTest(b.ctx, force)
-				b.access.Lock()
-				maps.Copy(b.result, nestedResult)
-				b.access.Unlock()
+				nestedResult, _ := b.session.testGroup(nestedCtx, urlTestGroupSessionKey{tag: tag, force: force}, func() (map[string]uint16, error) {
+					return nested.urlTest(nestedCtx, force)
+				})
+				if b.ctx.Err() == nil && len(nestedResult) > 0 {
+					b.access.Lock()
+					maps.Copy(b.result, nestedResult)
+					b.access.Unlock()
+				}
 				return nil, nil
 			})
 		case adapter.OutboundGroup:
@@ -685,8 +793,12 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 				continue
 			}
 			b.checked[tag] = true
+			sessionLink := link
+			if sessionLink == "" {
+				sessionLink = urltest.DefaultURL
+			}
 			b.batch.Go(tag, func() (any, error) {
-				testResult := b.session.test(b.ctx, urlTestSessionKey{tag: tag, link: link}, func() urlTestResult {
+				testResult := b.session.test(b.ctx, urlTestSessionKey{tag: tag, link: sessionLink}, func() urlTestResult {
 					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
 					defer cancel()
 					testChan := make(chan urlTestResult, 1)
@@ -705,14 +817,15 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					}
 					if result.err != nil {
 						b.logger.Debug("outbound ", tag, " unavailable: ", result.err)
-						b.history.DeleteURLTestHistory(tag)
+						b.history.DeleteURLTestHistoryWithoutNotify(tag)
 					} else {
 						b.logger.Debug("outbound ", tag, " available: ", result.delay, "ms")
-						b.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+						b.history.StoreURLTestHistoryWithoutNotify(tag, &adapter.URLTestHistory{
 							Time:  time.Now(),
 							Delay: result.delay,
 						})
 					}
+					b.session.markUpdated()
 					return result
 				})
 				if testResult.err == nil && b.ctx.Err() == nil {
