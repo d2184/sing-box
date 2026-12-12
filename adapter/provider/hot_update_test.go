@@ -594,8 +594,9 @@ func TestDynamicProviderParameterizedReferenceSafety(t *testing.T) {
 	parseCtx = service.ContextWith[option.EndpointOptionsRegistry](parseCtx, epRegistry)
 
 	registeredSub := `{"outbounds":[{"type":"socks","tag":"parsed-registered","server":"192.0.2.10","server_port":1080,"detour":{"tag":"wg","peer":"second"}}]}`
-	parsedOut, parsedEp, err := parser.ParseSubscription(parseCtx, registeredSub, nil, nil, "dyn")
+	parsedOut, parsedEp, err := parser.ParseSubscription(parseCtx, registeredSub)
 	require.NoError(t, err)
+	parsedOut, parsedEp = parser.ApplyOverrides(parsedOut, parsedEp, nil, nil, "dyn")
 	require.Len(t, parsedOut, 1)
 	require.Equal(t, "wg", parsedOut[0].Options.(*option.SOCKSOutboundOptions).Detour.Tag)
 	require.NotEmpty(t, parsedOut[0].Options.(*option.SOCKSOutboundOptions).Detour.Parameters)
@@ -604,8 +605,9 @@ func TestDynamicProviderParameterizedReferenceSafety(t *testing.T) {
 	require.True(t, found)
 
 	unregisteredSub := `{"outbounds":[{"type":"socks","tag":"parsed-unregistered","server":"192.0.2.10","server_port":1080,"detour":{"tag":"wg","peer":"first"}}]}`
-	parsedOut, parsedEp, err = parser.ParseSubscription(parseCtx, unregisteredSub, nil, nil, "dyn")
+	parsedOut, parsedEp, err = parser.ParseSubscription(parseCtx, unregisteredSub)
 	require.NoError(t, err)
+	parsedOut, parsedEp = parser.ApplyOverrides(parsedOut, parsedEp, nil, nil, "dyn")
 	require.Len(t, parsedOut, 1)
 	require.Equal(t, "wg", parsedOut[0].Options.(*option.SOCKSOutboundOptions).Detour.Tag)
 	require.NotEmpty(t, parsedOut[0].Options.(*option.SOCKSOutboundOptions).Detour.Parameters)
@@ -615,7 +617,9 @@ func TestDynamicProviderParameterizedReferenceSafety(t *testing.T) {
 	require.True(t, found)
 
 	plainExternalSub := `{"outbounds":[{"type":"socks","tag":"parsed-plain-ext","server":"192.0.2.10","server_port":1080,"detour":"nonexistent-ext"}]}`
-	parsedOut, _, err = parser.ParseSubscription(parseCtx, plainExternalSub, nil, nil, "dyn")
+	parsedOut, parsedEp, err = parser.ParseSubscription(parseCtx, plainExternalSub)
+	require.NoError(t, err)
+	parsedOut, _ = parser.ApplyOverrides(parsedOut, parsedEp, nil, nil, "dyn")
 	require.NoError(t, err)
 	require.Len(t, parsedOut, 1)
 	require.Empty(t, parsedOut[0].Options.(*option.SOCKSOutboundOptions).Detour.Tag)
