@@ -29,6 +29,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 )
@@ -50,14 +51,13 @@ type ProviderRemote struct {
 	provider         adapter.ProviderManager
 	cacheFile        adapter.CacheFile
 	httpClient       *http.Client
-	hash                hash.HashType
-	infoMu              sync.RWMutex
-	lastEtag            string
-	lastRawContent      string
-	lastUpdated         time.Time
-	hasSubscriptionInfo bool
-	subscriptionInfo    adapter.SubscriptionInfo
-	ticker              *time.Ticker
+	hash             hash.HashType
+	infoMu           sync.RWMutex
+	lastEtag         string
+	lastNodeOpts     []byte
+	lastUpdated      time.Time
+	subscriptionInfo adapter.SubscriptionInfo
+	ticker           *time.Ticker
 	updating         atomic.Bool
 
 	httpClientOptions *option.HTTPClientOptions
@@ -161,14 +161,10 @@ func (s *ProviderRemote) StartContext(ctx context.Context, startContext *adapter
 	s.ticker = time.NewTicker(s.updateInterval)
 	s.workers.Add(1)
 	go func() { defer s.workers.Done(); s.loopUpdate() }()
-	s.UpdateGroups()
 	return nil
 }
 
 func (s *ProviderRemote) Update() error {
-	if s.ticker != nil {
-		s.ticker.Reset(s.updateInterval)
-	}
 	ctx := interrupt.ContextWithIsProviderConnection(s.ctx)
 	return s.fetch(ctx, false)
 }
@@ -192,6 +188,7 @@ func (s *ProviderRemote) Close() error {
 	defer s.fetchAccess.Unlock()
 	if s.ticker != nil {
 		s.ticker.Stop()
+		s.ticker = nil
 	}
 	return common.Close(&s.Adapter)
 }
@@ -237,6 +234,13 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
+	if !isStart && s.ticker != nil {
+		defer func() {
+			if s.ctx.Err() == nil && s.ticker != nil {
+				s.ticker.Reset(s.updateInterval)
+			}
+		}()
+	}
 	s.logger.Debug("updating outbound provider ", s.Tag(), " from URL: ", s.url)
 	req, err := http.NewRequest(http.MethodGet, s.url, nil)
 	if err != nil {
@@ -259,35 +263,33 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
+		var cacheContent []byte
+		fileSaved := true
+		if hasInfo {
+			cacheContent = encodeCachedContent(true, info, s.lastNodeOpts)
+			if s.path != "" {
+				if err := s.saveCacheFile(cacheContent); err != nil {
+					fileSaved = false
+					s.logger.Error("save outbound provider cache file: ", err)
+				}
+			}
+		}
 		now := time.Now()
-		if !hasInfo {
-			s.infoMu.RLock()
-			if s.hasSubscriptionInfo {
-				info = s.subscriptionInfo
-				hasInfo = true
-			}
-			s.infoMu.RUnlock()
-		}
-		if s.path != "" {
-			if err := s.saveCacheFile(hasInfo, info, []byte(s.lastRawContent)); err != nil {
-				return E.Cause(err, "save outbound provider cache file")
-			}
-		}
 		s.infoMu.Lock()
-		s.subscriptionInfo = info
-		s.hasSubscriptionInfo = hasInfo
+		if hasInfo {
+			s.subscriptionInfo = info
+		}
 		s.lastUpdated = now
 		s.infoMu.Unlock()
-		if s.cacheFile != nil {
-			saveSub := s.cacheFile.LoadSubscription(s.Tag())
-			if saveSub != nil {
-				if s.path != "" {
-					saveSub.Hash = s.hash
-				} else {
-					saveSub.Content = encodeCachedContent(hasInfo, info, []byte(s.lastRawContent))
-				}
+		if s.cacheFile != nil && fileSaved {
+			if saveSub := s.cacheFile.LoadSubscription(s.Tag()); saveSub != nil {
 				saveSub.LastUpdated = now
 				saveSub.URLHash = s.urlHash[:]
+				if s.path != "" {
+					saveSub.Hash = s.hash
+				} else if hasInfo {
+					saveSub.Content = cacheContent
+				}
 				if err := s.cacheFile.SaveSubscription(s.Tag(), saveSub); err != nil {
 					s.logger.Error("save outbound provider cache file: ", err)
 				}
@@ -303,7 +305,7 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 		return err
 	}
 	content, _ := parser.DecodeBase64URLSafe(string(contentRaw))
-	if !hasInfo {
+	if !hasInfo && !strings.HasPrefix(strings.TrimSpace(content), "{") {
 		firstLine, others := getFirstLine(content)
 		if info, hasInfo = parseInfo(firstLine); hasInfo {
 			content, _ = parser.DecodeBase64URLSafe(others)
@@ -312,22 +314,21 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	if err := s.updateProviderFromContent(content); err != nil {
 		return err
 	}
-	s.lastRawContent = content
-	s.UpdateGroups()
 	s.infoMu.Lock()
 	s.lastEtag = resp.Header.Get("Etag")
 	s.subscriptionInfo = info
-	s.hasSubscriptionInfo = hasInfo
 	s.lastUpdated = time.Now()
 	s.infoMu.Unlock()
 	if s.path != "" || s.cacheFile != nil {
-		rawBytes := []byte(content)
+		cacheContent := encodeCachedContent(hasInfo, info, s.lastNodeOpts)
+		fileSaved := true
 		if s.path != "" {
-			if err = s.saveCacheFile(hasInfo, info, rawBytes); err != nil {
-				return E.Cause(err, "save outbound provider cache file")
+			if err := s.saveCacheFile(cacheContent); err != nil {
+				fileSaved = false
+				s.logger.Error("save outbound provider cache file: ", err)
 			}
 		}
-		if s.cacheFile != nil {
+		if s.cacheFile != nil && fileSaved {
 			saveSub := &adapter.SavedBinary{
 				LastUpdated: s.lastUpdated,
 				LastEtag:    s.lastEtag,
@@ -336,9 +337,9 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 			if s.path != "" {
 				saveSub.Hash = s.hash
 			} else {
-				saveSub.Content = encodeCachedContent(hasInfo, info, rawBytes)
+				saveSub.Content = cacheContent
 			}
-			if err = s.cacheFile.SaveSubscription(s.Tag(), saveSub); err != nil {
+			if err := s.cacheFile.SaveSubscription(s.Tag(), saveSub); err != nil {
 				s.logger.Error("save outbound provider cache file: ", err)
 			}
 		}
@@ -391,11 +392,14 @@ func (s *ProviderRemote) loadCacheFile() (bool, error) {
 	} else {
 		return false, nil
 	}
-	isRaw, err := s.loadFromContent(content)
-	if err != nil {
+	decodedContent, info, hasInfo, isRaw := decodeContent(content)
+	if err := s.updateProviderFromContent(decodedContent); err != nil {
 		return false, err
 	}
-	s.UpdateGroups()
+	s.infoMu.Lock()
+	if hasInfo {
+		s.subscriptionInfo = info
+	}
 	if isRaw {
 		s.lastUpdated, s.lastEtag = lastUpdated, lastEtag
 	} else {
@@ -404,21 +408,13 @@ func (s *ProviderRemote) loadCacheFile() (bool, error) {
 		s.lastUpdated = time.Time{}
 		s.lastEtag = ""
 	}
+	s.infoMu.Unlock()
 	return true, nil
-}
-
-func (s *ProviderRemote) loadFromContent(contentRaw []byte) (bool, error) {
-	content, isRaw := s.decodeContent(contentRaw)
-	if err := s.updateProviderFromContent(content); err != nil {
-		return false, err
-	}
-	s.lastRawContent = content
-	return isRaw, nil
 }
 
 const rawCacheHeader = "# sing-box-provider-raw: v1"
 
-func (s *ProviderRemote) decodeContent(contentRaw []byte) (string, bool) {
+func decodeContent(contentRaw []byte) (string, adapter.SubscriptionInfo, bool, bool) {
 	content, _ := parser.DecodeBase64URLSafe(string(contentRaw))
 	isRaw := false
 	firstLine, others := getFirstLine(content)
@@ -427,14 +423,14 @@ func (s *ProviderRemote) decodeContent(contentRaw []byte) (string, bool) {
 		content = others
 		firstLine, others = getFirstLine(content)
 	}
-	if info, ok := parseInfo(firstLine); ok {
-		s.infoMu.Lock()
-		s.subscriptionInfo = info
-		s.hasSubscriptionInfo = true
-		s.infoMu.Unlock()
-		content, _ = parser.DecodeBase64URLSafe(others)
+	if strings.HasPrefix(strings.TrimSpace(content), "{") {
+		return content, adapter.SubscriptionInfo{}, false, isRaw
 	}
-	return content, isRaw
+	if info, ok := parseInfo(firstLine); ok {
+		content, _ = parser.DecodeBase64URLSafe(others)
+		return content, info, true, isRaw
+	}
+	return content, adapter.SubscriptionInfo{}, false, isRaw
 }
 
 func (s *ProviderRemote) loopUpdate() {
@@ -454,12 +450,12 @@ func (s *ProviderRemote) loopUpdate() {
 		s.ticker.Reset(s.updateInterval)
 	}
 	for {
-		runtime.GC()
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.ticker.C:
 			s.updateOnce()
+			runtime.GC()
 			s.ticker.Reset(s.updateInterval)
 		}
 	}
@@ -482,8 +478,7 @@ func encodeCachedContent(hasInfo bool, info adapter.SubscriptionInfo, contentRaw
 	return append([]byte(prefix.String()), contentRaw...)
 }
 
-func (s *ProviderRemote) saveCacheFile(hasInfo bool, info adapter.SubscriptionInfo, contentRaw []byte) error {
-	content := encodeCachedContent(hasInfo, info, contentRaw)
+func (s *ProviderRemote) saveCacheFile(content []byte) error {
 	dir := filepath.Dir(s.path)
 	err := filemanager.MkdirAll(s.ctx, dir, 0o755)
 	if err != nil {
@@ -498,31 +493,46 @@ func (s *ProviderRemote) saveCacheFile(hasInfo bool, info adapter.SubscriptionIn
 }
 
 func (s *ProviderRemote) updateProviderFromContent(content string) error {
-	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content, s.overrideDialer, s.overrideEndpoint, s.Tag())
+	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content)
 	if err != nil {
 		return err
 	}
+	// Serialize before applying overrides, which mutate the node options in place.
+	source, err := json.MarshalContext(s.ctx, option.Options{
+		Outbounds: outboundOpts,
+		Endpoints: endpointOpts,
+	})
+	if err != nil {
+		return E.Cause(err, "marshal outbound provider source")
+	}
+	outboundOpts, endpointOpts = parser.ApplyOverrides(outboundOpts, endpointOpts, s.overrideDialer, s.overrideEndpoint, s.Tag())
+	outboundOpts, endpointOpts = s.filterOptions(outboundOpts, endpointOpts)
+	updateErr := s.UpdateNodes(outboundOpts, endpointOpts)
+	s.UpdateGroups()
+	if updateErr != nil {
+		return updateErr
+	}
+	s.lastNodeOpts = source
+	return nil
+}
+
+func (s *ProviderRemote) filterOptions(outboundOpts []option.Outbound, endpointOpts []option.Endpoint) ([]option.Outbound, []option.Endpoint) {
 	outboundOpts = common.Filter(outboundOpts, func(it option.Outbound) bool {
 		return (s.exclude == nil || !s.exclude.MatchString(it.Tag)) && (s.include == nil || s.include.MatchString(it.Tag))
 	})
 	endpointOpts = common.Filter(endpointOpts, func(it option.Endpoint) bool {
 		return (s.exclude == nil || !s.exclude.MatchString(it.Tag)) && (s.include == nil || s.include.MatchString(it.Tag))
 	})
-	updateErr := s.UpdateNodes(outboundOpts, endpointOpts)
-	s.UpdateGroups()
-	if updateErr != nil {
-		return updateErr
-	}
-	return nil
+	return outboundOpts, endpointOpts
 }
 
 func getFirstLine(content string) (string, string) {
-	lines := strings.Split(content, "\n")
-	if len(lines) == 1 {
-		return lines[0], ""
+	first, rest, found := strings.Cut(content, "\n")
+	first = strings.TrimSuffix(first, "\r")
+	if !found {
+		return first, ""
 	}
-	others := strings.Join(lines[1:], "\n")
-	return lines[0], others
+	return first, rest
 }
 
 func parseInfo(infoStr string) (adapter.SubscriptionInfo, bool) {
