@@ -281,14 +281,15 @@ func TestOverrideEndpointsPreservesExternalDetour(t *testing.T) {
 		]
 	}`
 
-	_, endpoints, err := ParseSubscription(
-		ctx,
-		payload,
+	outbounds, endpoints, err := ParseSubscription(ctx, payload)
+	require.NoError(t, err)
+	_, endpoints = ApplyOverrides(
+		outbounds,
+		endpoints,
 		&option.OverrideDialerOptions{Detour: common.Ptr(option.OutboundReference{Tag: "fallback-egress"})},
 		&option.OverrideEndpointOptions{OnDemand: common.Ptr(true)},
 		"sub",
 	)
-	require.NoError(t, err)
 	require.Len(t, endpoints, 5)
 
 	mq := endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
@@ -341,7 +342,7 @@ func TestParseSubscriptionNullYAMLDocumentDoesNotPanic(t *testing.T) {
 	for _, payload := range []string{"null", "~", "# comment only\n"} {
 		t.Run(payload, func(t *testing.T) {
 			require.NotPanics(t, func() {
-				_, _, err := ParseSubscription(context.Background(), payload, nil, nil, "sub")
+				_, _, err := ParseSubscription(context.Background(), payload)
 				require.ErrorContains(t, err, "no servers found")
 			})
 		})
@@ -383,9 +384,11 @@ func TestOverrideEndpointsTailscaleNestedDialers(t *testing.T) {
 		]
 	}`
 
-	_, endpoints, err := ParseSubscription(
-		ctx,
-		payload,
+	outbounds, endpoints, err := ParseSubscription(ctx, payload)
+	require.NoError(t, err)
+	_, endpoints = ApplyOverrides(
+		outbounds,
+		endpoints,
 		&option.OverrideDialerOptions{
 			BindInterface: new("en0"),
 			Detour:        new(option.OutboundReference{Tag: "fallback-egress"}),
@@ -393,7 +396,6 @@ func TestOverrideEndpointsTailscaleNestedDialers(t *testing.T) {
 		nil,
 		"sub",
 	)
-	require.NoError(t, err)
 	require.Len(t, endpoints, 1)
 
 	ts := endpoints[0].Options.(*option.TailscaleEndpointOptions)
