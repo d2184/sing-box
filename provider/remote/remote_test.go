@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	providerAdapter "github.com/sagernet/sing-box/adapter/provider"
+	"github.com/sagernet/sing-box/common/hash"
 	"github.com/sagernet/sing-box/common/httpclient"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/cachefile"
@@ -54,6 +55,39 @@ func (c *subscriptionCacheStub) SaveSubscription(_ string, value *adapter.SavedB
 	cp.URLHash = append([]byte(nil), value.URLHash...)
 	c.saved = &cp
 	return nil
+}
+
+type stubNode struct {
+	outbound.Adapter
+}
+
+func (*stubNode) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, errors.New("unsupported")
+}
+
+func (*stubNode) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unsupported")
+}
+
+func newCacheTestProvider(cache adapter.CacheFile, url string) (*ProviderRemote, map[string]string) {
+	detours := make(map[string]string)
+	registry := outbound.NewRegistry()
+	outbound.Register[option.SOCKSOutboundOptions](registry, C.TypeSOCKS, func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options option.SOCKSOutboundOptions) (adapter.Outbound, error) {
+		detours[tag] = options.DialerOptions.Detour.Tag
+		return &stubNode{Adapter: outbound.NewAdapter(C.TypeSOCKS, tag, []string{"tcp"}, nil)}, nil
+	})
+	ctx := service.ContextWith[option.OutboundOptionsRegistry](context.Background(), registry)
+	logFactory := log.NewNOPFactory()
+	logger := logFactory.NewLogger("test")
+	endpoints := endpoint.NewManager(endpoint.NewRegistry())
+	outbounds := outbound.NewManager(registry, endpoints, option.OutboundReference{})
+	if err := outbounds.Replace(ctx, nil, logger, "new-detour", C.TypeSOCKS, &option.SOCKSOutboundOptions{}); err != nil {
+		panic(err)
+	}
+	return &ProviderRemote{
+		Adapter: providerAdapter.NewAdapter(ctx, nil, outbounds, endpoints, logFactory, logger, "prov", C.ProviderTypeRemote, option.ProviderHealthCheckOptions{}),
+		ctx:     ctx, logger: logger, url: url, urlHash: sha256.Sum256([]byte(url)), cacheFile: cache,
+	}, detours
 }
 
 func TestProviderRemoteURLHash(t *testing.T) {
@@ -886,4 +920,547 @@ func TestProviderRemotePathCacheHash(t *testing.T) {
 	loaded, err = newProvider(cache, server.URL).loadCacheFile()
 	require.ErrorContains(t, err, "validation failed")
 	require.False(t, loaded)
+}
+
+func TestProviderRemoteCacheRawNodesAndReloadOptions(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[` +
+		`{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080},` +
+		`{"type":"socks","tag":"B","server":"127.0.0.1","server_port":1081,"detour":"original"}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, subscription)
+	}))
+	defer server.Close()
+
+	for _, usePath := range []bool{false, true} {
+		t.Run(map[bool]string{false: "database", true: "file"}[usePath], func(t *testing.T) {
+			cache := &subscriptionCacheStub{}
+			first, _ := newCacheTestProvider(cache, server.URL)
+			notifications := 0
+			first.RegisterCallback(func(string) error {
+				notifications++
+				return nil
+			})
+			if usePath {
+				first.path = filepath.Join(t.TempDir(), "cache.json")
+			}
+			first.httpClient = server.Client()
+			first.include = regexp.MustCompile(`^A$`)
+			require.NoError(t, first.fetch(context.Background(), true))
+			require.Equal(t, 1, notifications)
+			require.NotNil(t, cache.saved)
+			content := cache.saved.Content
+			if usePath {
+				var err error
+				content, err = os.ReadFile(first.path)
+				require.NoError(t, err)
+			}
+			require.Contains(t, string(content), `"tag":"B"`)
+			require.Contains(t, string(content), `"detour":"original"`)
+
+			second, detours := newCacheTestProvider(cache, server.URL)
+			second.path = first.path
+			second.include = regexp.MustCompile(`^B$`)
+			detour := option.OutboundReference{Tag: "new-detour"}
+			second.overrideDialer = &option.OverrideDialerOptions{Detour: &detour}
+			loaded, err := second.loadCacheFile()
+			require.NoError(t, err)
+			require.True(t, loaded)
+			_, found := second.Outbound("prov/A")
+			require.False(t, found)
+			_, found = second.Outbound("prov/B")
+			require.True(t, found)
+			require.Equal(t, detour.Tag, detours["prov/B"])
+		})
+	}
+}
+
+func TestProviderRemoteFilteredDetour(t *testing.T) {
+	const subscription = `{"outbounds":[` +
+		`{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080,"detour":"B"},` +
+		`{"type":"socks","tag":"B","server":"127.0.0.1","server_port":1081}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, subscription)
+	}))
+	defer server.Close()
+	cache := &subscriptionCacheStub{}
+	provider, _ := newCacheTestProvider(cache, server.URL)
+	provider.httpClient = server.Client()
+	provider.include = regexp.MustCompile(`^A$`)
+	detour := option.OutboundReference{Tag: "new-detour"}
+	provider.overrideDialer = &option.OverrideDialerOptions{Detour: &detour}
+	err := provider.fetch(context.Background(), true)
+	require.ErrorContains(t, err, "provider dependency not found: prov/B")
+	_, found := provider.Outbound("prov/A")
+	require.False(t, found)
+
+	cache.saved = &adapter.SavedBinary{Content: []byte(subscription)}
+	restored, _ := newCacheTestProvider(cache, server.URL)
+	restored.include = provider.include
+	restored.overrideDialer = provider.overrideDialer
+	loaded, err := restored.loadCacheFile()
+	require.False(t, loaded)
+	require.ErrorContains(t, err, "provider dependency not found: prov/B")
+	_, found = restored.Outbound("prov/A")
+	require.False(t, found)
+}
+
+func TestProviderRemoteCacheSubscriptionInfo304(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`
+	const firstInfo = "upload=1; download=2; total=30; expire=40"
+	const secondInfo = "upload=10; download=20; total=30; expire=40"
+	tests := []struct {
+		name     string
+		initial  string
+		update   string
+		expected adapter.SubscriptionInfo
+	}{
+		{"initial-only", firstInfo, "", adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 30, Expire: 40}},
+		{"both", firstInfo, secondInfo, adapter.SubscriptionInfo{Upload: 10, Download: 20, Total: 30, Expire: 40}},
+		{"update-only", "", secondInfo, adapter.SubscriptionInfo{Upload: 10, Download: 20, Total: 30, Expire: 40}},
+		{"neither", "", "", adapter.SubscriptionInfo{}},
+	}
+	for _, usePath := range []bool{false, true} {
+		for _, test := range tests {
+			name := map[bool]string{false: "database", true: "file"}[usePath] + "/" + test.name
+			t.Run(name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("If-None-Match") == "e1" {
+						if test.update != "" {
+							w.Header().Set("subscription-userinfo", test.update)
+						}
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+					w.Header().Set("ETag", "e1")
+					if test.initial != "" {
+						w.Header().Set("subscription-userinfo", test.initial)
+					}
+					_, _ = io.WriteString(w, subscription)
+				}))
+				defer server.Close()
+				cache := &subscriptionCacheStub{}
+				before, _ := newCacheTestProvider(cache, server.URL)
+				if usePath {
+					before.path = filepath.Join(t.TempDir(), "cache.json")
+				}
+				before.httpClient = server.Client()
+				require.NoError(t, before.fetch(context.Background(), true))
+				previousContent := append([]byte(nil), cache.saved.Content...)
+				if usePath {
+					var err error
+					previousContent, err = os.ReadFile(before.path)
+					require.NoError(t, err)
+				}
+				require.NoError(t, before.fetch(context.Background(), false))
+				require.Equal(t, test.expected, before.SubscriptionInfo())
+				content := cache.saved.Content
+				if usePath {
+					var err error
+					content, err = os.ReadFile(before.path)
+					require.NoError(t, err)
+					require.True(t, cache.saved.Hash.Equal(hash.MakeHash(content)), "database hash must match cache file")
+				}
+				require.True(t, strings.HasPrefix(string(content), rawCacheHeader+"\n"))
+				require.Equal(t, test.initial != "" || test.update != "", strings.HasPrefix(string(content), rawCacheHeader+"\n# "))
+				if test.update == "" {
+					require.Equal(t, previousContent, content)
+				}
+				after, _ := newCacheTestProvider(cache, server.URL)
+				after.path = before.path
+				loaded, err := after.loadCacheFile()
+				require.NoError(t, err)
+				require.True(t, loaded)
+				require.Equal(t, test.expected, after.SubscriptionInfo())
+				after.httpClient = server.Client()
+				require.NoError(t, after.fetch(context.Background(), false))
+				content = cache.saved.Content
+				if usePath {
+					content, err = os.ReadFile(after.path)
+					require.NoError(t, err)
+				}
+				require.True(t, strings.HasPrefix(string(content), rawCacheHeader+"\n"))
+				require.Equal(t, test.initial != "" || test.update != "", strings.HasPrefix(string(content), rawCacheHeader+"\n# "))
+			})
+		}
+	}
+}
+
+func TestProviderRemoteFetchJSONWithInfoLikeTag(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"outbounds":[{"type":"socks","tag":"n total=1","server":"127.0.0.1","server_port":1080}]}`)
+	}))
+	defer server.Close()
+	cache := &subscriptionCacheStub{}
+	provider, _ := newCacheTestProvider(cache, server.URL)
+	provider.httpClient = server.Client()
+	require.NoError(t, provider.fetch(context.Background(), true))
+	restored, _ := newCacheTestProvider(cache, server.URL)
+	loaded, err := restored.loadCacheFile()
+	require.NoError(t, err)
+	require.True(t, loaded)
+	_, found := restored.Outbound("prov/n total=1")
+	require.True(t, found)
+	require.Equal(t, adapter.SubscriptionInfo{}, restored.SubscriptionInfo())
+}
+
+func TestProviderRemoteFetchBodyInfoLine(t *testing.T) {
+	const info = "upload=1; download=2; total=3; expire=4"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "# "+info+"\n"+`{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`)
+	}))
+	defer server.Close()
+	cache := &subscriptionCacheStub{}
+	provider, _ := newCacheTestProvider(cache, server.URL)
+	provider.httpClient = server.Client()
+	require.NoError(t, provider.fetch(context.Background(), true))
+	require.True(t, strings.HasPrefix(string(cache.saved.Content), rawCacheHeader+"\n# "+info+";\n"))
+	restored, _ := newCacheTestProvider(cache, server.URL)
+	loaded, err := restored.loadCacheFile()
+	require.NoError(t, err)
+	require.True(t, loaded)
+	require.Equal(t, adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}, restored.SubscriptionInfo())
+}
+
+func TestProviderRemoteCacheInfoLine(t *testing.T) {
+	t.Parallel()
+	const compact = `{"outbounds":[{"type":"socks","tag":"n total=1","server":"127.0.0.1","server_port":1080}]}`
+	for _, firstLine := range []string{"", "# upload=1; download=2; total=3; expire=4;", "upload=1; download=2; total=3; expire=4"} {
+		name := firstLine
+		if name == "" {
+			name = "compact JSON"
+		}
+		t.Run(name, func(t *testing.T) {
+			content := compact
+			if firstLine != "" {
+				content = firstLine + "\n" + compact
+			}
+			cache := &subscriptionCacheStub{saved: &adapter.SavedBinary{Content: []byte(content)}}
+			provider, _ := newCacheTestProvider(cache, "https://example.com")
+			loaded, err := provider.loadCacheFile()
+			require.NoError(t, err)
+			require.True(t, loaded)
+			_, found := provider.Outbound("prov/n total=1")
+			require.True(t, found)
+			if strings.HasPrefix(content, "{") {
+				require.Equal(t, adapter.SubscriptionInfo{}, provider.SubscriptionInfo())
+			} else {
+				require.Equal(t, adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}, provider.SubscriptionInfo())
+			}
+		})
+	}
+}
+
+func TestProviderRemoteCacheCRLFHeader(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`
+	const url = "https://example.com/sub"
+	cachePath := filepath.Join(t.TempDir(), "sub.json")
+	raw := encodeCachedContent(true, adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}, []byte(subscription))
+	crlf := strings.ReplaceAll(string(raw), "\n", "\r\n")
+	require.NoError(t, os.WriteFile(cachePath, []byte(crlf), 0o600))
+
+	provider, _ := newCacheTestProvider(nil, url)
+	provider.path = cachePath
+	loaded, err := provider.loadCacheFile()
+	require.NoError(t, err)
+	require.True(t, loaded)
+	require.False(t, provider.UpdatedAt().IsZero())
+	require.Equal(t, adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}, provider.SubscriptionInfo())
+	_, found := provider.Outbound("prov/A")
+	require.True(t, found)
+}
+
+func TestProviderRemoteCacheDecodeFailureDoesNotMutateSubscriptionInfo(t *testing.T) {
+	t.Parallel()
+	cache := &subscriptionCacheStub{
+		saved: &adapter.SavedBinary{
+			Content: []byte(rawCacheHeader + "\n# upload=1; download=2; total=3; expire=4;\nnot-valid-subscription"),
+		},
+	}
+	provider, _ := newCacheTestProvider(cache, "https://example.com/sub")
+	loaded, err := provider.loadCacheFile()
+	require.Error(t, err)
+	require.False(t, loaded)
+	require.Equal(t, adapter.SubscriptionInfo{}, provider.SubscriptionInfo())
+}
+
+func TestProviderRemoteUpdateAfterClose(t *testing.T) {
+	t.Parallel()
+	ctx, _, _ := newTestRemoteProviderEnv(t, nil)
+	pIface, err := NewProviderRemote(ctx, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+		URL: "https://example.com/sub",
+	})
+	require.NoError(t, err)
+	p := pIface.(*ProviderRemote)
+	p.ticker = time.NewTicker(time.Hour)
+	require.NoError(t, p.Close())
+	require.Nil(t, p.ticker)
+	require.ErrorIs(t, p.Update(), context.Canceled)
+	require.Nil(t, p.ticker)
+}
+
+func TestProviderRemoteSaveCacheFileFailureDoesNotCorruptDB(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = io.WriteString(w, subscription)
+	}))
+	defer server.Close()
+
+	// Make target path unwritable (directory) to simulate saveCacheFile failure.
+	badCache := &subscriptionCacheStub{}
+	badProvider, _ := newCacheTestProvider(badCache, server.URL)
+	badProvider.path = t.TempDir()
+	badProvider.httpClient = server.Client()
+	require.NoError(t, badProvider.fetch(context.Background(), true))
+	_, found := badProvider.Outbound("prov/A")
+	require.True(t, found)
+	require.Nil(t, badCache.saved)
+	require.Empty(t, badProvider.lastEtag)
+
+	// Once the path becomes writable, the next fetch sends no If-None-Match,
+	// persists cache+DB, and subsequent 304 responses sync updated ETags.
+	var requests int
+	recoverServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests == 1 {
+			require.Empty(t, r.Header.Get("If-None-Match"))
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = io.WriteString(w, subscription)
+			return
+		}
+		require.Equal(t, `"v1"`, r.Header.Get("If-None-Match"))
+		w.Header().Set("ETag", `"v2"`)
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer recoverServer.Close()
+
+	badProvider.url = recoverServer.URL
+	badProvider.urlHash = sha256.Sum256([]byte(recoverServer.URL))
+	badProvider.path = filepath.Join(t.TempDir(), "recovered.json")
+	badProvider.httpClient = recoverServer.Client()
+	require.NoError(t, badProvider.fetch(context.Background(), false))
+	require.NotNil(t, badCache.saved)
+	require.Equal(t, `"v1"`, badCache.saved.LastEtag)
+
+	require.NoError(t, badProvider.fetch(context.Background(), false))
+	require.Equal(t, `"v2"`, badProvider.lastEtag)
+	require.Equal(t, `"v2"`, badCache.saved.LastEtag)
+}
+
+func TestProviderRemoteClashCachePreservesRawText(t *testing.T) {
+	t.Parallel()
+	const clashSub = `proxies:
+  - name: good
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: bad-snell
+    type: snell
+    server: 127.0.0.1
+    port: 1081
+    psk: secret
+    version: 3
+  - name: bad-hy2
+    type: hysteria2
+    server: 127.0.0.1
+    port: 1082
+    password: secret
+    obfs: unknown-obfs
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, clashSub)
+	}))
+	defer server.Close()
+
+	for _, usePath := range []bool{false, true} {
+		t.Run(map[bool]string{false: "database", true: "file"}[usePath], func(t *testing.T) {
+			cache := &subscriptionCacheStub{}
+			first, _ := newCacheTestProvider(cache, server.URL)
+			if usePath {
+				first.path = filepath.Join(t.TempDir(), "clash.yaml")
+			}
+			first.exclude = regexp.MustCompile(`^bad-`)
+			first.httpClient = server.Client()
+			require.NoError(t, first.fetch(context.Background(), true))
+			_, found := first.Outbound("prov/good")
+			require.True(t, found)
+			require.NotNil(t, cache.saved)
+			cachedContent := cache.saved.Content
+			if usePath {
+				var err error
+				cachedContent, err = os.ReadFile(first.path)
+				require.NoError(t, err)
+			}
+			require.Equal(t, rawCacheHeader+"\n"+clashSub, string(cachedContent))
+
+			restored, _ := newCacheTestProvider(cache, server.URL)
+			restored.path = first.path
+			restored.exclude = regexp.MustCompile(`^bad-`)
+			loaded, err := restored.loadCacheFile()
+			require.NoError(t, err)
+			require.True(t, loaded)
+			_, found = restored.Outbound("prov/good")
+			require.True(t, found)
+		})
+	}
+}
+
+func TestParseInfoAndFetchInfoLikeFirstLine(t *testing.T) {
+	t.Parallel()
+	validCases := []struct {
+		name     string
+		input    string
+		expected adapter.SubscriptionInfo
+	}{
+		{"standard", "upload=1; download=2; total=3; expire=4", adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}},
+		{"comment_trailing_semicolon", "# upload=1; download=2; total=3; expire=4;", adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}},
+		{"empty_expire", "upload=1; download=2; total=3; expire=", adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 0}},
+		{"extra_field", "upload=1; download=2; total=3; expire=4; reset_day=15", adapter.SubscriptionInfo{Upload: 1, Download: 2, Total: 3, Expire: 4}},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			info, ok := parseInfo(tc.input)
+			require.True(t, ok)
+			require.Equal(t, tc.expected, info)
+		})
+	}
+
+	invalidCases := []struct {
+		name  string
+		input string
+	}{
+		{"empty", ""},
+		{"comment_only", "#"},
+		{"compact_json", `{"outbounds":[{"type":"socks","tag":"n total=1","server":"127.0.0.1","server_port":1080}]}`},
+		{"bom_json", "\xef\xbb\xbf" + `{"outbounds":[{"type":"socks","tag":"n total=1","server":"127.0.0.1","server_port":1080}]}`},
+		{"raw_link_fragment", "trojan://pass@127.0.0.1:443?sni=a.example.com#HK total=100"},
+		{"raw_link_query", "trojan://pass@127.0.0.1:443?sni=a.example.com&expire=123#node"},
+		{"inline_yaml", `proxies: [{name: "total=1", type: socks5}]`},
+		{"freeform_comment", "# total=1 nodes available"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			info, ok := parseInfo(tc.input)
+			require.False(t, ok)
+			require.Equal(t, adapter.SubscriptionInfo{}, info)
+		})
+	}
+
+	// Ensure a raw link subscription whose first line contains total=100 is not dropped.
+	const rawLink = "trojan://pass@127.0.0.1:443?sni=a.example.com#HK%20total=100"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, rawLink)
+	}))
+	defer server.Close()
+	ctx, _, _ := newTestRemoteProviderEnv(t, nil)
+	pIface, err := NewProviderRemote(ctx, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+		URL: server.URL,
+	})
+	require.NoError(t, err)
+	p := pIface.(*ProviderRemote)
+	defer func() { require.NoError(t, p.Close()) }()
+	p.httpClient = server.Client()
+	require.NoError(t, p.fetch(ctx, true))
+	_, found := p.Outbound("sub/HK total=100")
+	require.True(t, found)
+	require.Equal(t, adapter.SubscriptionInfo{}, p.SubscriptionInfo())
+}
+
+func TestProviderRemote304MissingCacheResetsETag(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"e1"` {
+			w.Header().Set("subscription-userinfo", "upload=10; download=20; total=30; expire=40")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"e1"`)
+		_, _ = io.WriteString(w, subscription)
+	}))
+	defer server.Close()
+
+	// File cache removed externally before a 304 with new userinfo resets ETag so next fetch rebuilds cache.
+	cache := &subscriptionCacheStub{}
+	p, _ := newCacheTestProvider(cache, server.URL)
+	p.path = filepath.Join(t.TempDir(), "cache.json")
+	p.httpClient = server.Client()
+	require.NoError(t, p.fetch(context.Background(), true))
+	require.NoError(t, os.Remove(p.path))
+
+	require.NoError(t, p.fetch(context.Background(), false))
+	require.Empty(t, p.lastEtag)
+
+	require.NoError(t, p.fetch(context.Background(), false))
+	require.Equal(t, `"e1"`, p.lastEtag)
+	_, err := os.Stat(p.path)
+	require.NoError(t, err)
+
+	// Database record removed externally before a 304 also resets ETag.
+	dbCache := &subscriptionCacheStub{}
+	pDB, _ := newCacheTestProvider(dbCache, server.URL)
+	pDB.httpClient = server.Client()
+	require.NoError(t, pDB.fetch(context.Background(), true))
+	dbCache.saved = nil
+	require.NoError(t, pDB.fetch(context.Background(), false))
+	require.Empty(t, pDB.lastEtag)
+}
+
+type updatingRejectedLogger struct {
+	log.ContextLogger
+	rejected chan struct{}
+}
+
+func (l *updatingRejectedLogger) Error(args ...any) {
+	if strings.Contains(fmt.Sprint(args...), "provider is updating") {
+		select {
+		case l.rejected <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestProviderRemoteLoopUpdateTickerSurvivesConcurrentUpdate(t *testing.T) {
+	t.Parallel()
+	const subscription = `{"outbounds":[{"type":"socks","tag":"A","server":"127.0.0.1","server_port":1080}]}`
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, subscription)
+	}))
+	defer server.Close()
+
+	p, _ := newCacheTestProvider(nil, server.URL)
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.ctx = ctx
+	p.cancel = cancel
+	p.httpClient = server.Client()
+	p.updateInterval = 20 * time.Millisecond
+	p.ticker = time.NewTicker(p.updateInterval)
+	rejected := make(chan struct{}, 1)
+	p.logger = &updatingRejectedLogger{ContextLogger: p.logger, rejected: rejected}
+	defer func() { require.NoError(t, p.Close()) }()
+
+	// Simulate an in-flight external Update blocking the initial immediate refresh.
+	p.updating.Store(true)
+	p.workers.Add(1)
+	go func() {
+		defer p.workers.Done()
+		p.loopUpdate(true)
+	}()
+
+	select {
+	case <-rejected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for immediate updateOnce to hit updating guard")
+	}
+	p.updating.Store(false)
+
+	require.Eventually(t, func() bool {
+		return requests.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond, "ticker must remain active after immediate updateOnce collision")
 }
