@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"os"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -22,6 +23,7 @@ type Manager struct {
 	ctx                      context.Context
 	logger                   log.ContextLogger
 	access                   sync.Mutex
+	closed                   bool
 	defines                  map[string]option.HTTPClient
 	sharedTransports         map[string]*sharedManagedTransport
 	managedTransports        []*ManagedTransport
@@ -62,27 +64,34 @@ func (m *Manager) Name() string {
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
+	switch stage {
+	case adapter.StartStateInitialize:
+		scope.Add(m.close)
+		return nil
+	case adapter.StartStateStart:
+		if m.defaultTag != "" {
+			m.access.Lock()
+			sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
+			if err == nil {
+				m.defaultTransport = sharedTransport
+			}
+			m.access.Unlock()
+			if err != nil {
+				return E.Cause(err, "resolve default http client")
+			}
+		}
+		return nil
+	default:
 		return nil
 	}
-	if m.defaultTag != "" {
-		m.access.Lock()
-		sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
-		if err == nil {
-			m.defaultTransport = sharedTransport
-		}
-		m.access.Unlock()
-		if err != nil {
-			return E.Cause(err, "resolve default http client")
-		}
-	}
-	scope.Add(m.close)
-	return nil
 }
 
 func (m *Manager) DefaultTransport() adapter.HTTPTransport {
 	m.access.Lock()
 	defer m.access.Unlock()
+	if m.closed {
+		return nil
+	}
 	if m.defaultTransport == nil && m.defaultTag != "" {
 		transport, err := m.resolveSharedLocked(m.defaultTag)
 		if err != nil {
@@ -110,48 +119,39 @@ func (m *Manager) DefaultTransport() adapter.HTTPTransport {
 }
 
 func (m *Manager) ResolveTransport(ctx context.Context, logger logger.ContextLogger, options option.HTTPClientOptions) (adapter.HTTPTransport, error) {
-	if options.Tag != "" {
-		if options.ResolveOnDetour {
-			define, loaded := m.defines[options.Tag]
-			if !loaded {
-				return nil, E.New("http_client not found: ", options.Tag)
-			}
-			resolvedOptions := define.Options()
-			resolvedOptions.ResolveOnDetour = true
-			transport, err := NewTransport(ctx, logger, options.Tag, resolvedOptions)
-			if err != nil {
-				return nil, err
-			}
-			m.trackTransport(transport)
-			return transport, nil
-		}
-		sharedTransport, err := m.resolveShared(options.Tag)
+	m.access.Lock()
+	defer m.access.Unlock()
+	if m.closed {
+		return nil, os.ErrClosed
+	}
+	if options.Tag != "" && !options.ResolveOnDetour {
+		sharedTransport, err := m.resolveSharedLocked(options.Tag)
 		if err != nil {
 			return nil, err
 		}
 		return newSharedRef(sharedTransport.managed, sharedTransport.shared), nil
 	}
-	transport, err := NewTransport(ctx, logger, "", options)
+	resolvedOptions := options
+	if options.Tag != "" {
+		define, loaded := m.defines[options.Tag]
+		if !loaded {
+			return nil, E.New("http_client not found: ", options.Tag)
+		}
+		resolvedOptions = define.Options()
+		resolvedOptions.ResolveOnDetour = true
+	}
+	transport, err := NewTransport(ctx, logger, options.Tag, resolvedOptions)
 	if err != nil {
 		return nil, err
 	}
-	m.trackTransport(transport)
+	m.managedTransports = append(m.managedTransports, transport)
 	return transport, nil
 }
 
-func (m *Manager) trackTransport(transport *ManagedTransport) {
-	m.access.Lock()
-	defer m.access.Unlock()
-	m.managedTransports = append(m.managedTransports, transport)
-}
-
-func (m *Manager) resolveShared(tag string) (*sharedManagedTransport, error) {
-	m.access.Lock()
-	defer m.access.Unlock()
-	return m.resolveSharedLocked(tag)
-}
-
 func (m *Manager) resolveSharedLocked(tag string) (*sharedManagedTransport, error) {
+	if m.closed {
+		return nil, os.ErrClosed
+	}
 	if sharedTransport, loaded := m.sharedTransports[tag]; loaded {
 		return sharedTransport, nil
 	}
@@ -183,6 +183,7 @@ func (m *Manager) ResetNetwork() {
 func (m *Manager) close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
+	m.closed = true
 	var err error
 	for _, transport := range m.managedTransports {
 		err = E.Append(err, transport.close(), func(err error) error {
@@ -191,6 +192,7 @@ func (m *Manager) close() error {
 	}
 	m.managedTransports = nil
 	m.sharedTransports = nil
+	m.defaultTransport = nil
 	return err
 }
 
