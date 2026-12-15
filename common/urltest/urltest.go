@@ -22,6 +22,8 @@ import (
 	"github.com/sagernet/sing/common/observable"
 )
 
+const DefaultURL = "https://www.gstatic.com/generate_204"
+
 type HistoryStorage struct {
 	access       sync.RWMutex
 	delayHistory map[string]*adapter.URLTestHistory
@@ -62,10 +64,22 @@ func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 	s.access.Unlock()
 }
 
+func (s *HistoryStorage) DeleteURLTestHistoryWithoutNotify(tag string) {
+	s.access.Lock()
+	delete(s.delayHistory, tag)
+	s.access.Unlock()
+}
+
 func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) {
 	s.access.Lock()
 	s.delayHistory[tag] = history
 	s.notifyUpdated()
+	s.access.Unlock()
+}
+
+func (s *HistoryStorage) StoreURLTestHistoryWithoutNotify(tag string, history *adapter.URLTestHistory) {
+	s.access.Lock()
+	s.delayHistory[tag] = history
 	s.access.Unlock()
 }
 
@@ -109,7 +123,7 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) 
 
 func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
 	if link == "" {
-		link = "https://www.gstatic.com/generate_204"
+		link = DefaultURL
 	}
 	linkURL, err := url.Parse(link)
 	if err != nil {
