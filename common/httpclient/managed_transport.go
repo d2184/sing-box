@@ -3,6 +3,7 @@ package httpclient
 import (
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -24,6 +25,7 @@ type ManagedTransport struct {
 	rebuildAccess sync.Mutex
 	factory       func() (innerTransport, error)
 	cheapRebuild  bool
+	closed        atomic.Bool
 
 	dialer          N.Dialer
 	headers         http.Header
@@ -47,10 +49,12 @@ type managedResponseBody struct {
 	once    sync.Once
 }
 
-func (e *transportEpoch) tryClose() {
+func (e *transportEpoch) close() error {
+	var err error
 	e.closeOnce.Do(func() {
-		e.transport.Close()
+		err = e.transport.Close()
 	})
+	return err
 }
 
 func (b *managedResponseBody) Read(p []byte) (int, error) {
@@ -64,19 +68,25 @@ func (b *managedResponseBody) Close() error {
 }
 
 func (t *ManagedTransport) getEpoch() (*transportEpoch, error) {
+	if t.closed.Load() {
+		return nil, os.ErrClosed
+	}
 	epoch := t.epoch.Load()
 	if epoch != nil {
 		return epoch, nil
 	}
 	t.rebuildAccess.Lock()
 	defer t.rebuildAccess.Unlock()
+	if t.closed.Load() {
+		return nil, os.ErrClosed
+	}
 	epoch = t.epoch.Load()
 	if epoch != nil {
 		return epoch, nil
 	}
 	inner, err := t.factory()
 	if err != nil {
-		return nil, err
+		return nil, E.Cause(err, "rebuild http transport")
 	}
 	epoch = &transportEpoch{transport: inner}
 	t.epoch.Store(epoch)
@@ -99,7 +109,7 @@ func (t *ManagedTransport) acquireEpoch() (*transportEpoch, error) {
 
 func (t *ManagedTransport) releaseEpoch(epoch *transportEpoch) {
 	if epoch.active.Add(-1) == 0 && epoch.marked.Load() {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
@@ -109,14 +119,14 @@ func (t *ManagedTransport) retireEpoch(epoch *transportEpoch) {
 	}
 	epoch.marked.Store(true)
 	if epoch.active.Load() == 0 {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
 func (t *ManagedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	epoch, err := t.acquireEpoch()
 	if err != nil {
-		return nil, E.Cause(err, "rebuild http transport")
+		return nil, err
 	}
 	if t.tag != "" {
 		if transportTag, loaded := transportTagFromContext(request.Context()); loaded && transportTag == t.tag {
@@ -150,10 +160,13 @@ func (t *ManagedTransport) CloseIdleConnections() {
 }
 
 func (t *ManagedTransport) Reset() {
+	if t.closed.Load() {
+		return
+	}
 	oldEpoch := t.epoch.Swap(nil)
 	if t.cheapRebuild {
 		t.rebuildAccess.Lock()
-		if t.epoch.Load() == nil {
+		if !t.closed.Load() && t.epoch.Load() == nil {
 			inner, err := t.factory()
 			if err == nil {
 				t.epoch.Store(&transportEpoch{transport: inner})
@@ -165,9 +178,12 @@ func (t *ManagedTransport) Reset() {
 }
 
 func (t *ManagedTransport) close() error {
+	t.rebuildAccess.Lock()
+	t.closed.Store(true)
 	epoch := t.epoch.Swap(nil)
+	t.rebuildAccess.Unlock()
 	if epoch != nil {
-		return epoch.transport.Close()
+		return epoch.close()
 	}
 	return nil
 }

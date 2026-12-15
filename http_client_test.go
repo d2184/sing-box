@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 
@@ -13,10 +14,12 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,7 +73,9 @@ func TestDefaultHTTPClientBeforeStart(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range 20 {
-					manager.DefaultTransport()
+					if transport := manager.DefaultTransport(); transport != nil {
+						transport.CloseIdleConnections()
+					}
 				}
 			}()
 			err := instance.Start()
@@ -140,4 +145,90 @@ func TestRemoteRuleSetDefaultHTTPClient(t *testing.T) {
 	require.Equal(t, []string{"chosen"}, headers)
 	access.Unlock()
 	require.Empty(t, reports.snapshot())
+}
+
+func TestHTTPClientManagerAfterCloseAndStartFailure(t *testing.T) {
+	t.Run("closed implicit manager does not fall back", func(t *testing.T) {
+		instance, ctx, reports := newHTTPClientTestBox(t, `{"log":{"disabled":true}}`)
+		require.NoError(t, instance.Start())
+		require.NoError(t, instance.Close())
+		manager := service.FromContext[adapter.HTTPClientManager](ctx)
+		require.Nil(t, manager.DefaultTransport())
+		_, err := manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{})
+		require.ErrorIs(t, err, os.ErrClosed)
+		_, err = manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{
+			Tag:             "missing",
+			ResolveOnDetour: true,
+		})
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.Empty(t, reports.snapshot())
+	})
+
+	t.Run("start failure closes manager initialized before error", func(t *testing.T) {
+		instance, ctx, reports := newHTTPClientTestBox(t, `{
+			"log":{"disabled":true},
+			"dns":{"servers":[{"type":"local","tag":"dns"}]},
+			"http_clients":[{"tag":"other","domain_resolver":"dns"}],
+			"route":{"default_http_client":"missing"}
+		}`)
+		manager := service.FromContext[adapter.HTTPClientManager](ctx)
+		transport, err := manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{Tag: "other"})
+		require.NoError(t, err)
+		require.NotNil(t, transport)
+		require.ErrorContains(t, instance.Start(), "http_client not found: missing")
+		require.Nil(t, manager.DefaultTransport())
+		_, err = manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{Tag: "other"})
+		require.ErrorIs(t, err, os.ErrClosed)
+		_, err = manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{
+			Tag:             "other",
+			ResolveOnDetour: true,
+		})
+		require.ErrorIs(t, err, os.ErrClosed)
+		request, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
+		require.NoError(t, err)
+		_, err = transport.RoundTrip(request)
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.Empty(t, reports.snapshot())
+	})
+
+	t.Run("concurrent resolve and close", func(t *testing.T) {
+		instance, ctx, _ := newHTTPClientTestBox(t, `{
+			"log":{"disabled":true},
+			"dns":{"servers":[{"type":"local","tag":"dns"}]},
+			"http_clients":[{"tag":"other","domain_resolver":"dns"}]
+		}`)
+		require.NoError(t, instance.Start())
+		manager := service.FromContext[adapter.HTTPClientManager](ctx)
+		nopLogger := log.NewNOPFactory().Logger()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					if transport := manager.DefaultTransport(); transport != nil {
+						transport.CloseIdleConnections()
+					}
+					for _, options := range []option.HTTPClientOptions{
+						{Tag: "other"},
+						{Tag: "other", ResolveOnDetour: true},
+						{
+							DialerOptions: option.DialerOptions{
+								AbstractDialerOptions: option.AbstractDialerOptions{
+									DomainResolver: &option.DomainResolveOptions{Server: "dns"},
+								},
+							},
+						},
+					} {
+						if _, err := manager.ResolveTransport(ctx, nopLogger, options); err != nil {
+							assert.ErrorIs(t, err, os.ErrClosed)
+						}
+					}
+				}
+			}()
+		}
+		require.NoError(t, instance.Close())
+		wg.Wait()
+		require.Nil(t, manager.DefaultTransport())
+	})
 }
