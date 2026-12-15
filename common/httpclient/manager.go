@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"os"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -28,6 +29,7 @@ type Manager struct {
 	defaultTag               string
 	defaultTransport         *sharedManagedTransport
 	defaultTransportFallback func() (*ManagedTransport, error)
+	closed                   bool
 }
 
 type sharedManagedTransport struct {
@@ -62,27 +64,34 @@ func (m *Manager) Name() string {
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
+	switch stage {
+	case adapter.StartStateInitialize:
+		scope.Add(m.close)
+		return nil
+	case adapter.StartStateStart:
+		if m.defaultTag != "" {
+			m.access.Lock()
+			sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
+			if err == nil {
+				m.defaultTransport = sharedTransport
+			}
+			m.access.Unlock()
+			if err != nil {
+				return E.Cause(err, "resolve default http client")
+			}
+		}
+		return nil
+	default:
 		return nil
 	}
-	if m.defaultTag != "" {
-		m.access.Lock()
-		sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
-		if err == nil {
-			m.defaultTransport = sharedTransport
-		}
-		m.access.Unlock()
-		if err != nil {
-			return E.Cause(err, "resolve default http client")
-		}
-	}
-	scope.Add(m.close)
-	return nil
 }
 
 func (m *Manager) DefaultTransport() adapter.HTTPTransport {
 	m.access.Lock()
 	defer m.access.Unlock()
+	if m.closed {
+		return nil
+	}
 	if m.defaultTransport == nil && m.defaultTag != "" {
 		transport, err := m.resolveSharedLocked(m.defaultTag)
 		if err != nil {
@@ -122,7 +131,10 @@ func (m *Manager) ResolveTransport(ctx context.Context, logger logger.ContextLog
 			if err != nil {
 				return nil, err
 			}
-			m.trackTransport(transport)
+			if !m.trackTransport(transport) {
+				transport.close()
+				return nil, os.ErrClosed
+			}
 			return transport, nil
 		}
 		sharedTransport, err := m.resolveShared(options.Tag)
@@ -135,14 +147,21 @@ func (m *Manager) ResolveTransport(ctx context.Context, logger logger.ContextLog
 	if err != nil {
 		return nil, err
 	}
-	m.trackTransport(transport)
+	if !m.trackTransport(transport) {
+		transport.close()
+		return nil, os.ErrClosed
+	}
 	return transport, nil
 }
 
-func (m *Manager) trackTransport(transport *ManagedTransport) {
+func (m *Manager) trackTransport(transport *ManagedTransport) bool {
 	m.access.Lock()
 	defer m.access.Unlock()
+	if m.closed {
+		return false
+	}
 	m.managedTransports = append(m.managedTransports, transport)
+	return true
 }
 
 func (m *Manager) resolveShared(tag string) (*sharedManagedTransport, error) {
@@ -152,6 +171,9 @@ func (m *Manager) resolveShared(tag string) (*sharedManagedTransport, error) {
 }
 
 func (m *Manager) resolveSharedLocked(tag string) (*sharedManagedTransport, error) {
+	if m.closed {
+		return nil, os.ErrClosed
+	}
 	if sharedTransport, loaded := m.sharedTransports[tag]; loaded {
 		return sharedTransport, nil
 	}
@@ -183,6 +205,7 @@ func (m *Manager) ResetNetwork() {
 func (m *Manager) close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
+	m.closed = true
 	var err error
 	for _, transport := range m.managedTransports {
 		err = E.Append(err, transport.close(), func(err error) error {
@@ -191,6 +214,7 @@ func (m *Manager) close() error {
 	}
 	m.managedTransports = nil
 	m.sharedTransports = nil
+	m.defaultTransport = nil
 	return err
 }
 
