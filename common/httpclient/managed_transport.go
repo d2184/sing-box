@@ -3,6 +3,7 @@ package httpclient
 import (
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +23,12 @@ var _ adapter.HTTPTransport = (*ManagedTransport)(nil)
 
 type ManagedTransport struct {
 	epoch            atomic.Pointer[transportEpoch]
-	rebuildAccess    sync.Mutex
+	access           sync.Mutex
 	factory          func(*versionFallback) (innerTransport, error)
 	allowFallback    bool
 	rotationInterval time.Duration
 	cheapRebuild     bool
+	closed           bool
 
 	dialer          N.Dialer
 	headers         http.Header
@@ -53,10 +55,12 @@ type managedResponseBody struct {
 	once    sync.Once
 }
 
-func (e *transportEpoch) tryClose() {
+func (e *transportEpoch) close() error {
+	var err error
 	e.closeOnce.Do(func() {
-		e.transport.Close()
+		err = e.transport.Close()
 	})
+	return err
 }
 
 func (b *managedResponseBody) Read(p []byte) (int, error) {
@@ -78,8 +82,11 @@ func (e *transportEpoch) expired(interval time.Duration) bool {
 }
 
 func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
-	t.rebuildAccess.Lock()
-	defer t.rebuildAccess.Unlock()
+	t.access.Lock()
+	defer t.access.Unlock()
+	if t.closed {
+		return os.ErrClosed
+	}
 	if t.epoch.Load() != previous {
 		return nil
 	}
@@ -94,9 +101,7 @@ func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
 	if err != nil {
 		return err
 	}
-	if !t.epoch.CompareAndSwap(previous, next) {
-		return next.transport.Close()
-	}
+	t.epoch.Store(next)
 	if previous != nil {
 		previous.transport.CloseIdleConnections()
 		t.retireEpoch(previous)
@@ -125,7 +130,7 @@ func (t *ManagedTransport) acquireEpoch(request *http.Request) (*transportEpoch,
 
 func (t *ManagedTransport) releaseEpoch(epoch *transportEpoch) {
 	if epoch.active.Add(-1) == 0 && epoch.marked.Load() {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
@@ -135,7 +140,7 @@ func (t *ManagedTransport) retireEpoch(epoch *transportEpoch) {
 	}
 	epoch.marked.Store(true)
 	if epoch.active.Load() == 0 {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
@@ -167,6 +172,8 @@ func (t *ManagedTransport) RoundTrip(request *http.Request) (*http.Response, err
 }
 
 func (t *ManagedTransport) CloseIdleConnections() {
+	t.access.Lock()
+	defer t.access.Unlock()
 	oldEpoch := t.epoch.Swap(nil)
 	if oldEpoch == nil {
 		return
@@ -176,17 +183,22 @@ func (t *ManagedTransport) CloseIdleConnections() {
 }
 
 func (t *ManagedTransport) Reset() {
+	t.access.Lock()
 	oldEpoch := t.epoch.Swap(nil)
+	t.retireEpoch(oldEpoch)
+	t.access.Unlock()
 	if t.cheapRebuild {
 		_ = t.rebuild(nil)
 	}
-	t.retireEpoch(oldEpoch)
 }
 
 func (t *ManagedTransport) close() error {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.closed = true
 	epoch := t.epoch.Swap(nil)
 	if epoch != nil {
-		return epoch.transport.Close()
+		return epoch.close()
 	}
 	return nil
 }
