@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
@@ -139,5 +141,24 @@ func TestRemoteRuleSetDefaultHTTPClient(t *testing.T) {
 	access.Lock()
 	require.Equal(t, []string{"chosen"}, headers)
 	access.Unlock()
+	require.Empty(t, reports.snapshot())
+}
+
+func TestStartFailureClosesInitializedHTTPClient(t *testing.T) {
+	instance, ctx, reports := newHTTPClientTestBox(t, `{
+		"log":{"disabled":true},
+		"dns":{"servers":[{"type":"local","tag":"dns"}]},
+		"http_clients":[{"tag":"other","domain_resolver":"dns"}],
+		"route":{"default_http_client":"missing"}
+	}`)
+	manager := service.FromContext[adapter.HTTPClientManager](ctx)
+	transport, err := manager.ResolveTransport(ctx, log.NewNOPFactory().Logger(), option.HTTPClientOptions{Tag: "other"})
+	require.NoError(t, err)
+	require.NotNil(t, transport)
+	require.ErrorContains(t, instance.Start(), "http_client not found: missing")
+	request, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(request)
+	require.ErrorIs(t, err, os.ErrClosed)
 	require.Empty(t, reports.snapshot())
 }

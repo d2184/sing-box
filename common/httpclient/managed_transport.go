@@ -3,6 +3,7 @@ package httpclient
 import (
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ type ManagedTransport struct {
 	allowFallback    bool
 	rotationInterval time.Duration
 	cheapRebuild     bool
+	closed           atomic.Bool
 
 	dialer          N.Dialer
 	headers         http.Header
@@ -53,10 +55,12 @@ type managedResponseBody struct {
 	once    sync.Once
 }
 
-func (e *transportEpoch) tryClose() {
+func (e *transportEpoch) close() error {
+	var err error
 	e.closeOnce.Do(func() {
-		e.transport.Close()
+		err = e.transport.Close()
 	})
+	return err
 }
 
 func (b *managedResponseBody) Read(p []byte) (int, error) {
@@ -80,6 +84,9 @@ func (e *transportEpoch) expired(interval time.Duration) bool {
 func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
 	t.rebuildAccess.Lock()
 	defer t.rebuildAccess.Unlock()
+	if t.closed.Load() {
+		return os.ErrClosed
+	}
 	if t.epoch.Load() != previous {
 		return nil
 	}
@@ -125,7 +132,7 @@ func (t *ManagedTransport) acquireEpoch(request *http.Request) (*transportEpoch,
 
 func (t *ManagedTransport) releaseEpoch(epoch *transportEpoch) {
 	if epoch.active.Add(-1) == 0 && epoch.marked.Load() {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
@@ -135,7 +142,7 @@ func (t *ManagedTransport) retireEpoch(epoch *transportEpoch) {
 	}
 	epoch.marked.Store(true)
 	if epoch.active.Load() == 0 {
-		epoch.tryClose()
+		_ = epoch.close()
 	}
 }
 
@@ -184,9 +191,12 @@ func (t *ManagedTransport) Reset() {
 }
 
 func (t *ManagedTransport) close() error {
+	t.rebuildAccess.Lock()
+	t.closed.Store(true)
 	epoch := t.epoch.Swap(nil)
+	t.rebuildAccess.Unlock()
 	if epoch != nil {
-		return epoch.transport.Close()
+		return epoch.close()
 	}
 	return nil
 }

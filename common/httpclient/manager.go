@@ -62,22 +62,26 @@ func (m *Manager) Name() string {
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
+	switch stage {
+	case adapter.StartStateInitialize:
+		scope.Add(m.close)
+		return nil
+	case adapter.StartStateStart:
+		if m.defaultTag != "" {
+			m.access.Lock()
+			sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
+			if err == nil {
+				m.defaultTransport = sharedTransport
+			}
+			m.access.Unlock()
+			if err != nil {
+				return E.Cause(err, "resolve default http client")
+			}
+		}
+		return nil
+	default:
 		return nil
 	}
-	if m.defaultTag != "" {
-		m.access.Lock()
-		sharedTransport, err := m.resolveSharedLocked(m.defaultTag)
-		if err == nil {
-			m.defaultTransport = sharedTransport
-		}
-		m.access.Unlock()
-		if err != nil {
-			return E.Cause(err, "resolve default http client")
-		}
-	}
-	scope.Add(m.close)
-	return nil
 }
 
 func (m *Manager) DefaultTransport() adapter.HTTPTransport {
@@ -191,6 +195,7 @@ func (m *Manager) close() error {
 	}
 	m.managedTransports = nil
 	m.sharedTransports = nil
+	m.defaultTransport = nil
 	return err
 }
 
